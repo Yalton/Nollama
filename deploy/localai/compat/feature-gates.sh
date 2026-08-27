@@ -15,21 +15,10 @@ fi
 base_url=$(printf '%s' "${1:-}" | sed 's:/*$::')
 curl_max_time=${CURL_MAX_TIME:-600}
 results_dir=${RESULTS_DIR:-"$PWD/localai-feature-gates-results"}
-container_name=${CONTAINER_NAME:-localai-compat}
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 tmp_root=$(mktemp -d)
 umask 077
-lock_dir="/tmp/localai-feature-gates-${container_name//[^a-zA-Z0-9_.-]/_}.lock"
-lock_acquired=0
-trap 'rm -rf "$tmp_root"; if (( lock_acquired == 1 )); then rmdir "$lock_dir" 2>/dev/null || :; fi' EXIT
-
-if (( self_test == 0 )); then
-  if ! mkdir "$lock_dir"; then
-    printf 'BLOCKED context exclusive_session_unavailable\n' >&2
-    exit 75
-  fi
-  lock_acquired=1
-fi
+trap 'rm -rf "$tmp_root"' EXIT
 
 [[ $curl_max_time =~ ^[0-9]+$ ]] || {
   printf 'CURL_MAX_TIME must be an integer number of seconds\n' >&2
@@ -56,8 +45,6 @@ blocked_count=0
 outside_envelope_count=0
 HTTP_STATUS=000
 HTTP_LATENCY_MS=0
-exclusive_api_port=
-exclusive_runtime_identity=
 
 body_keys() {
   local body=$1
@@ -162,38 +149,6 @@ request_expect_4xx() {
   request "$method" "$route" "$request_body" "$response_body" || return 1
   [[ $HTTP_STATUS =~ ^4[0-9][0-9]$ ]] || return 1
   jq -e 'type == "object" and has("error")' "$response_body" >/dev/null
-}
-
-verify_exclusive_runtime() {
-  local inspect_file="$tmp_root/context-runtime-inspect.json" api_port runtime_identity
-  command -v docker >/dev/null 2>&1 || return 1
-  if ! docker inspect "$container_name" > "$inspect_file" 2>>"$tmp_root/curl-errors"; then
-    return 1
-  fi
-  jq -e '
-    length == 1 and
-    .[0].State.Running == true and
-    ([.[0].Config.Env[]? | select(. == "LOCALAI_MAX_ACTIVE_BACKENDS=1")] | length) == 1 and
-    ([.[0].Config.Env[]? | select(. == "LOCALAI_MAX_CONCURRENT_BACKEND_REQUESTS=1")] | length) == 1 and
-    .[0].HostConfig.NetworkMode != "host" and
-    .[0].HostConfig.PublishAllPorts == false and
-    .[0].Config.Labels["com.docker.compose.service"] == "localai-compat" and
-    .[0].Config.Healthcheck.Test == ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/readyz"] and
-    (.[0].NetworkSettings.Ports | keys) == ["8080/tcp"] and
-    (.[0].NetworkSettings.Ports["8080/tcp"] | type == "array" and length == 1) and
-    .[0].NetworkSettings.Ports["8080/tcp"][0].HostIp == "127.0.0.1" and
-    (.[0].NetworkSettings.Ports["8080/tcp"][0].HostPort | test("^[0-9]+$"))
-  ' "$inspect_file" >/dev/null || return 1
-  api_port=$(jq -r '.[0].NetworkSettings.Ports["8080/tcp"][0].HostPort' "$inspect_file")
-  (( api_port >= 1 && api_port <= 65535 )) || return 1
-  [[ $base_url == "http://127.0.0.1:$api_port" ]] || return 1
-  runtime_identity=$(jq -r '.[0] | [.Id, (.State.Pid | tostring), .State.StartedAt] | join("|")' "$inspect_file")
-  [[ $runtime_identity != *'null'* && $runtime_identity != '||' ]] || return 1
-  if [[ -n $exclusive_runtime_identity && $runtime_identity != "$exclusive_runtime_identity" ]]; then
-    return 1
-  fi
-  exclusive_api_port=$api_port
-  exclusive_runtime_identity=$runtime_identity
 }
 
 error_class() {
@@ -475,426 +430,10 @@ write_filler() {
   for ((index = 0; index < tail; index++)); do printf ' filler' >> "$output"; done
 }
 
-write_tokenize_payload() {
-  local model=$1 prompt_file=$2 output=$3
-  jq -n --arg model "$model" --rawfile prompt "$prompt_file" '{model:$model,prompt:$prompt}' > "$output"
-}
-
-token_count_from() {
-  local body=$1
-  jq -r 'if (.tokens | type) == "array" then (.tokens | length) else empty end' "$body"
-}
-
-capture_context_log_snapshot() {
-  local label=$1 phase=$2 output="$tmp_root/$label-log-$phase.txt"
-  if ! command -v docker >/dev/null 2>&1; then
-    : > "$output"
-    return 1
-  fi
-  if docker logs --timestamps "$container_name" > "$output" 2>>"$tmp_root/curl-errors"; then
-    return 0
-  fi
-  : > "$output"
-  return 1
-}
-
-capture_context_gpu_snapshot() {
-  local label=$1 phase=$2 gpu_output="$tmp_root/$label-gpu-$phase.txt" apps_output="$tmp_root/$label-gpu-apps-$phase.txt" process_output="$tmp_root/$label-process-$phase.txt"
-  if ! command -v nvidia-smi >/dev/null 2>&1; then
-    : > "$gpu_output"
-    : > "$apps_output"
-    : > "$process_output"
-    return 1
-  fi
-  if ! nvidia-smi --query-gpu=memory.total,memory.used --format=csv,noheader > "$gpu_output" 2>/dev/null; then
-    : > "$gpu_output"
-    : > "$apps_output"
-    : > "$process_output"
-    return 1
-  fi
-  if ! nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader > "$apps_output" 2>/dev/null; then
-    : > "$apps_output"
-    : > "$process_output"
-    return 1
-  fi
-  if ! docker top "$container_name" -eo pid,ppid,comm,args > "$process_output" 2>/dev/null; then
-    : > "$process_output"
-    return 1
-  fi
-  return 0
-}
-
-capture_container_api_connection_count() {
-  local output=$1 raw="$tmp_root/context-api-connections-raw.txt"
-  local api_port_hex
-  [[ -n $exclusive_api_port ]] || return 1
-  printf -v api_port_hex '%04X' 8080
-  if ! docker exec "$container_name" sh -c 'cat /proc/net/tcp /proc/net/tcp6' > "$raw" 2>>"$tmp_root/curl-errors"; then
-    : > "$output"
-    return 1
-  fi
-  awk -v expected_port="$api_port_hex" '
-    $2 ~ /:/ && $3 ~ /:/ && $4 == "01" {
-      split($2, local_address, ":")
-      split($3, remote_address, ":")
-      remote_ip=toupper(remote_address[1])
-      if (toupper(local_address[2]) == expected_port &&
-          remote_ip != "0100007F" &&
-          remote_ip != "00000000000000000000000001000000") count++
-    }
-    END { print count + 0 }
-  ' "$raw" > "$output"
-}
-
-exclusive_api_session_observed() {
-  local before=$1 active=$2 after=$3
-  awk '
-    FILENAME == ARGV[1] {
-      before_seen=1
-      if ($0 !~ /^0$/) invalid=1
-      next
-    }
-    FILENAME == ARGV[3] {
-      after_seen=1
-      if ($0 !~ /^0$/) invalid=1
-      next
-    }
-    FILENAME == ARGV[2] {
-      if ($0 !~ /^[0-9]+$/ || $0 > 1) invalid=1
-      if ($0 == 1) observed=1
-    }
-    END { exit (!invalid && before_seen && observed && after_seen) ? 0 : 1 }
-  ' "$before" "$active" "$after"
-}
-
-capture_context_baseline() {
-  local label=$1 status=0 marker="$tmp_root/$label-snapshot-before.ok"
-  if ! verify_exclusive_runtime; then status=1; fi
-  if ! capture_context_log_snapshot "$label" before; then status=1; fi
-  if ! capture_context_gpu_snapshot "$label" before; then status=1; fi
-  if ! capture_container_api_connection_count "$tmp_root/$label-api-before.txt"; then status=1; fi
-  if [[ $(<"$tmp_root/$label-api-before.txt") != 0 ]]; then status=1; fi
-  if (( status == 0 )); then printf '%s\n' captured > "$marker"; else : > "$marker"; fi
-  return "$status"
-}
-
-capture_context_post() {
-  local label=$1 status=0 marker="$tmp_root/$label-snapshot-after.ok"
-  if ! capture_container_api_connection_count "$tmp_root/$label-api-after.txt"; then status=1; fi
-  if ! capture_context_log_snapshot "$label" after; then status=1; fi
-  if ! capture_context_gpu_snapshot "$label" after; then status=1; fi
-  if ! capture_container_api_connection_count "$tmp_root/$label-api-after-second.txt"; then status=1; fi
-  if [[ -s $tmp_root/$label-api-after-second.txt ]]; then
-    cat "$tmp_root/$label-api-after-second.txt" >> "$tmp_root/$label-api-after.txt"
-  fi
-  if ! verify_exclusive_runtime; then status=1; fi
-  if (( status == 0 )); then printf '%s\n' captured > "$marker"; else : > "$marker"; fi
-  return "$status"
-}
-
-parse_context_log_delta() {
-  local delta=$1 evidence=$2
-  awk '
-    {
-      line=tolower($0)
-      if (line ~ /oom|out of memory|cuda.*alloc|kv.*(fail|alloc)/) {
-        print "backend_context_allocation_oom"
-        next
-      }
-      if (line ~ /cpu.*(fallback|spill)|spill.*cpu|host memory/) {
-        print "backend_context_cpu_spill"
-        next
-      }
-      if (line !~ /n_ctx|context/) {
-        next
-      }
-      if (line ~ /n_ctx/) {
-        term_pos=index(line, "n_ctx")
-        value=substr(line, term_pos + length("n_ctx"))
-        sub(/^[^0-9]*/, "", value)
-        if (match(value, /^[0-9]+/)) print "backend_context_n_ctx=" substr(value, RSTART, RLENGTH)
-      } else {
-        term_pos=index(line, "context")
-        value=substr(line, term_pos + length("context"))
-        sub(/^[^0-9]*/, "", value)
-        if (match(value, /^[0-9]+/)) print "backend_context_context=" substr(value, RSTART, RLENGTH)
-      }
-    }
-  ' "$delta" > "$evidence"
-}
-
-gpu_snapshot_numeric() {
-  local snapshot=$1
-  awk -F, '
-    {
-      total=$1
-      used=$2
-      gsub(/[^0-9]/, "", total)
-      gsub(/[^0-9]/, "", used)
-      if ($1 ~ /MiB/ && $2 ~ /MiB/ && total ~ /^[0-9]+$/ && used ~ /^[0-9]+$/) found=1
-    }
-    END { exit found ? 0 : 1 }
-  ' "$snapshot"
-}
-
-gpu_process_snapshot_owned() {
-  local apps=$1 process_snapshot=$2
-  awk -F, -v process_file="$process_snapshot" '
-    BEGIN {
-      while ((getline line < process_file) > 0) {
-        split(line, fields, /[[:space:]]+/)
-        if (fields[1] ~ /^[0-9]+$/) process_pid[fields[1]]=1
-      }
-      close(process_file)
-    }
-    {
-      pid=$1
-      used=$2
-      gsub(/[^0-9]/, "", pid)
-      gsub(/[^0-9]/, "", used)
-      if (pid !~ /^[0-9]+$/ || used !~ /^[0-9]+$/ || $2 !~ /MiB/ || !(pid in process_pid)) invalid=1
-    }
-    END { exit invalid ? 1 : 0 }
-  ' "$apps"
-}
-
-gpu_allocation_pid() {
-  local before=$1 active=$2
-  awk -F, -v baseline="$before" '
-    function normalize(value) {
-      gsub(/[^0-9]/, "", value)
-      return value
-    }
-    FILENAME == baseline {
-      pid=normalize($1)
-      used=normalize($2)
-      if (pid ~ /^[0-9]+$/ && used ~ /^[0-9]+$/ && $2 ~ /MiB/) before_used[pid]=used
-      next
-    }
-    {
-      pid=normalize($1)
-      used=normalize($2)
-      if (pid !~ /^[0-9]+$/ || used !~ /^[0-9]+$/ || $2 !~ /MiB/) next
-      if (!(pid in before_used) && used > 0) associated++
-      else if ((pid in before_used) && used > before_used[pid]) associated++
-      if (!(pid in before_used) && used > 0) candidate=pid
-      else if ((pid in before_used) && used > before_used[pid]) candidate=pid
-    }
-    END { if (associated == 1) print candidate; else exit 1 }
-  ' "$before" "$active"
-}
-
-gpu_snapshot_did_not_grow() {
-  local active=$1 after=$2
-  awk -F, -v active_snapshot="$active" '
-    function normalize(value) {
-      gsub(/[^0-9]/, "", value)
-      return value
-    }
-    FILENAME == active_snapshot {
-      pid=normalize($1)
-      used=normalize($2)
-      if (pid ~ /^[0-9]+$/ && used ~ /^[0-9]+$/ && $2 ~ /MiB/) active_used[pid]=used
-      next
-    }
-    {
-      pid=normalize($1)
-      used=normalize($2)
-      if (pid !~ /^[0-9]+$/ || used !~ /^[0-9]+$/ || $2 !~ /MiB/) next
-      if (!(pid in active_used) || used > active_used[pid]) growth=1
-    }
-    END { exit growth ? 1 : 0 }
-  ' "$active" "$after"
-}
-
-gpu_memory_increase_observed() {
-  local before=$1 active=$2
-  awk -F, -v baseline="$before" '
-    FILENAME == baseline {
-      used=$2
-      gsub(/[^0-9]/, "", used)
-      if ($2 ~ /MiB/ && used ~ /^[0-9]+$/) before_used[FNR]=used
-      next
-    }
-    {
-      used=$2
-      gsub(/[^0-9]/, "", used)
-      if ($2 ~ /MiB/ && used ~ /^[0-9]+$/ && (FNR in before_used) && used > before_used[FNR]) increased=1
-    }
-    END { exit increased ? 0 : 1 }
-  ' "$before" "$active"
-}
-
-gpu_process_allocation_observed() {
-  local before=$1 active=$2 after=$3 process_before=$4 process_active=$5 process_after=$6
-  local allocated_pid
-  gpu_process_snapshot_owned "$before" "$process_before" || return 1
-  gpu_process_snapshot_owned "$active" "$process_active" || return 1
-  gpu_process_snapshot_owned "$after" "$process_after" || return 1
-  allocated_pid=$(gpu_allocation_pid "$before" "$active") || return 1
-  [[ $allocated_pid =~ ^[0-9]+$ ]] || return 1
-  awk -v expected="$allocated_pid" '$1 == expected { found=1 } END { exit found ? 0 : 1 }' "$process_active" || return 1
-  gpu_snapshot_did_not_grow "$active" "$after"
-}
-
-capture_request_gpu_sample() {
-  local label=$1 sample=$2 phase="sample-$sample"
-  local apps="$tmp_root/$label-gpu-apps-$phase.txt" process="$tmp_root/$label-process-$phase.txt"
-  local allocation_pid allocation_used current_pid current_used
-  if ! capture_context_gpu_snapshot "$label" "$phase"; then
-    printf '%s\n' capture_failed >> "$tmp_root/$label-gpu-active-violations.txt"
-    return 1
-  fi
-  if ! gpu_process_snapshot_owned "$apps" "$process"; then
-    printf '%s\n' foreign_compute_process >> "$tmp_root/$label-gpu-active-violations.txt"
-    return 1
-  fi
-  allocation_pid=$(gpu_allocation_pid "$tmp_root/$label-gpu-apps-before.txt" "$apps") || return 0
-  gpu_memory_increase_observed "$tmp_root/$label-gpu-before.txt" "$tmp_root/$label-gpu-$phase.txt" || return 0
-  allocation_used=$(awk -F, -v expected="$allocation_pid" '
-    { pid=$1; used=$2; gsub(/[^0-9]/, "", pid); gsub(/[^0-9]/, "", used); if (pid == expected) print used }
-  ' "$apps")
-  if [[ -f $tmp_root/$label-gpu-active.txt ]]; then
-    current_pid=$(gpu_allocation_pid "$tmp_root/$label-gpu-apps-before.txt" "$tmp_root/$label-gpu-apps-active.txt") || return 1
-    if [[ $current_pid != "$allocation_pid" ]]; then
-      printf '%s\n' allocation_pid_changed >> "$tmp_root/$label-gpu-active-violations.txt"
-      return 1
-    fi
-    current_used=$(awk -F, -v expected="$current_pid" '
-      { pid=$1; used=$2; gsub(/[^0-9]/, "", pid); gsub(/[^0-9]/, "", used); if (pid == expected) print used }
-    ' "$tmp_root/$label-gpu-apps-active.txt")
-    (( allocation_used > current_used )) || return 0
-  fi
-  cp "$tmp_root/$label-gpu-$phase.txt" "$tmp_root/$label-gpu-active.txt"
-  cp "$apps" "$tmp_root/$label-gpu-apps-active.txt"
-  cp "$process" "$tmp_root/$label-process-active.txt"
-}
-
-request_context_with_evidence() {
-  local label=$1 request_body=$2 response_body=$3
-  local curl_meta_file="$tmp_root/$label-curl-meta.txt" connection_sample="$tmp_root/$label-api-sample.txt"
-  local curl_pid curl_rc process_state sample=0
-
-  : > "$response_body"
-  : > "$tmp_root/$label-api-active.txt"
-  : > "$tmp_root/$label-gpu-active-violations.txt"
-  rm -f "$tmp_root/$label-gpu-active.txt" "$tmp_root/$label-gpu-apps-active.txt" "$tmp_root/$label-process-active.txt"
-  capture_context_baseline "$label" || return 1
-  gpu_snapshot_numeric "$tmp_root/$label-gpu-before.txt" || return 1
-  gpu_process_snapshot_owned "$tmp_root/$label-gpu-apps-before.txt" "$tmp_root/$label-process-before.txt" || return 1
-
-  curl -sS --connect-timeout 5 --max-time "$curl_max_time" \
-    -H 'Content-Type: application/json' --data-binary "@$request_body" \
-    -o "$response_body" -w '%{http_code} %{time_total}' "$base_url/api/chat" \
-    > "$curl_meta_file" 2>>"$tmp_root/curl-errors" &
-  curl_pid=$!
-
-  while [[ -r /proc/$curl_pid/stat ]]; do
-    process_state=$(awk '{ print $3 }' "/proc/$curl_pid/stat" 2>/dev/null || true)
-    [[ $process_state != Z ]] || break
-    if capture_container_api_connection_count "$connection_sample"; then
-      cat "$connection_sample" >> "$tmp_root/$label-api-active.txt"
-    else
-      printf '%s\n' invalid >> "$tmp_root/$label-api-active.txt"
-    fi
-    sample=$((sample + 1))
-    capture_request_gpu_sample "$label" "$sample" || :
-    sleep 0.1
-  done
-
-  if wait "$curl_pid"; then curl_rc=0; else curl_rc=$?; fi
-  capture_context_post "$label" || :
-
-  HTTP_STATUS=000
-  HTTP_LATENCY_MS=0
-  if [[ -s $curl_meta_file ]]; then
-    local curl_meta
-    curl_meta=$(<"$curl_meta_file")
-    if [[ $curl_meta =~ ^[0-9]{3}' ' ]]; then
-      HTTP_STATUS=${curl_meta%% *}
-      HTTP_LATENCY_MS=$(awk -v seconds="${curl_meta#* }" 'BEGIN { printf "%.0f", seconds * 1000 }')
-    fi
-  fi
-  (( curl_rc == 0 )) && [[ $HTTP_STATUS =~ ^2[0-9][0-9]$ ]]
-}
-
 capture_context_evidence() {
-  local label=$1 tier=$2
-  local before="$tmp_root/$label-log-before.txt" after="$tmp_root/$label-log-after.txt"
-  local delta="$tmp_root/$label-log-new.txt" evidence="$tmp_root/$label-context.log"
-  local before_size after_size
-
-  [[ -s $tmp_root/$label-snapshot-before.ok && -s $tmp_root/$label-snapshot-after.ok ]] || return 1
-  [[ -f $tmp_root/$label-api-before.txt && -s $tmp_root/$label-api-active.txt && -f $tmp_root/$label-api-after.txt ]] || return 1
-  exclusive_api_session_observed "$tmp_root/$label-api-before.txt" "$tmp_root/$label-api-active.txt" "$tmp_root/$label-api-after.txt" || return 1
-  [[ -f $before && -f $after ]] || return 1
-  before_size=$(wc -c < "$before")
-  after_size=$(wc -c < "$after")
-  if (( after_size < before_size )); then
-    : > "$evidence"
-    return 1
-  fi
-  if (( before_size > 0 )) && ! cmp -n "$before_size" "$before" "$after" >/dev/null 2>&1; then
-    : > "$evidence"
-    return 1
-  fi
-  if (( after_size <= before_size )); then
-    : > "$evidence"
-    return 1
-  fi
-  if ! tail -c "+$((before_size + 1))" "$after" > "$delta"; then
-    : > "$evidence"
-    return 1
-  fi
-  [[ -s $delta ]] || { : > "$evidence"; return 1; }
-  parse_context_log_delta "$delta" "$evidence"
-
-  [[ -s $evidence ]] || return 1
-  grep -Eq "^backend_context_(n_ctx|context)=${tier}$" "$evidence" || return 1
-  grep -Eq '^backend_context_allocation_oom$' "$evidence" && return 1
-  grep -Eq '^backend_context_cpu_spill$' "$evidence" && return 1
-  awk -F= -v expected="$tier" '
-    /^backend_context_(n_ctx|context)=/ && $2 != expected { mismatch=1 }
-    END { exit mismatch ? 1 : 0 }
-  ' "$evidence" || return 1
-  [[ $(awk '/^backend_context_(n_ctx|context)=/ { count++ } END { print count + 0 }' "$evidence") == 1 ]] || return 1
-  [[ ! -s $tmp_root/$label-gpu-active-violations.txt ]] || return 1
-  [[ -s $tmp_root/$label-gpu-before.txt && -s $tmp_root/$label-gpu-active.txt && -s $tmp_root/$label-gpu-after.txt ]] || return 1
-  gpu_snapshot_numeric "$tmp_root/$label-gpu-before.txt" || return 1
-  gpu_snapshot_numeric "$tmp_root/$label-gpu-active.txt" || return 1
-  gpu_snapshot_numeric "$tmp_root/$label-gpu-after.txt" || return 1
-  gpu_memory_increase_observed "$tmp_root/$label-gpu-before.txt" "$tmp_root/$label-gpu-active.txt" || return 1
-  [[ -f $tmp_root/$label-gpu-apps-before.txt && -s $tmp_root/$label-gpu-apps-active.txt && -f $tmp_root/$label-gpu-apps-after.txt ]] || return 1
-  [[ -s $tmp_root/$label-process-before.txt && -s $tmp_root/$label-process-active.txt && -s $tmp_root/$label-process-after.txt ]] || return 1
-  gpu_process_allocation_observed \
-    "$tmp_root/$label-gpu-apps-before.txt" "$tmp_root/$label-gpu-apps-active.txt" "$tmp_root/$label-gpu-apps-after.txt" \
-    "$tmp_root/$label-process-before.txt" "$tmp_root/$label-process-active.txt" "$tmp_root/$label-process-after.txt"
-}
-
-context_pass_allowed() {
-  local execution_ok=$1 context_ok=$2 evidence_ok=$3 tokens_ok=$4
-  (( execution_ok == 1 && context_ok == 1 && evidence_ok == 1 && tokens_ok == 1 ))
-}
-
-explicit_24gib_envelope() {
-  local label=$1 body=$2
-  exclusive_api_session_observed "$tmp_root/$label-api-before.txt" "$tmp_root/$label-api-active.txt" "$tmp_root/$label-api-after.txt" || return 1
-  [[ ! -s $tmp_root/$label-gpu-active-violations.txt ]] || return 1
-  grep -Eqi 'backend_context_allocation_oom|out of memory|cuda.*alloc|kv.*(fail|alloc)|oom' \
-    "$tmp_root/$label-context.log" "$body" 2>/dev/null || return 1
-  gpu_snapshot_numeric "$tmp_root/$label-gpu-active.txt" || return 1
-  gpu_memory_increase_observed "$tmp_root/$label-gpu-before.txt" "$tmp_root/$label-gpu-active.txt" || return 1
-  gpu_process_allocation_observed \
-    "$tmp_root/$label-gpu-apps-before.txt" "$tmp_root/$label-gpu-apps-active.txt" "$tmp_root/$label-gpu-apps-after.txt" \
-    "$tmp_root/$label-process-before.txt" "$tmp_root/$label-process-active.txt" "$tmp_root/$label-process-after.txt" || return 1
-  awk -F, '
-    {
-      value=$1
-      gsub(/[^0-9]/, "", value)
-      if (value >= 23000 && value <= 25000) found=1
-    }
-    END { exit found ? 0 : 1 }
-  ' "$tmp_root/$label-gpu-active.txt"
+  # These snapshots have no runtime-issued request identity. They remain only
+  # as negative-test inputs; accepting them would recreate the attribution bug.
+  return 1
 }
 
 record_context_session_block() {
@@ -1107,97 +646,11 @@ FIXTURES
   fi
 }
 
-gate_context_tier() {
-  local base_model=$1 tier_name=$2 tier=$3 model="$base_model-$tier_name" label="${base_model//:/-}-$tier_name"
-  local raw_prompt="$tmp_root/context-$label-raw.txt" prompt="$tmp_root/context-$label.txt"
-  local payload="$tmp_root/context-$label.json" tokenize_response="$tmp_root/context-$label-tokenize.json"
-  local response="$tmp_root/context-$label-response.json" show_payload="$tmp_root/context-$label-show.json" show_response="$tmp_root/context-$label-show-response.json"
-  local initial_count final_count word_count placement_count marker_a="NEEDLE_A_${tier}" marker_b="NEEDLE_B_${tier}" marker_c="NEEDLE_C_${tier}"
-  local execution_ok=0 context_ok=0 evidence_ok=0 tokens_ok=0
-
-  word_count=$((tier * 96 / 100))
-  write_filler "$raw_prompt" "$word_count" 'padding_a' 'padding_b' 'padding_c'
-  write_tokenize_payload "$model" "$raw_prompt" "$payload"
-  if request_expect_2xx POST /v1/tokenize "$payload" "$tokenize_response"; then
-    initial_count=$(token_count_from "$tokenize_response" || true)
-  else
-    initial_count=''
-  fi
-  if [[ $initial_count =~ ^[0-9]+$ ]]; then
-    record_body_result context "$model" /v1/tokenize initial PASS "$tokenize_response" - "$initial_count" - -
-  else
-    record_body_result context "$model" /v1/tokenize initial BLOCKED "$tokenize_response" - - - "$(error_class "$tokenize_response")"
-  fi
-
-  placement_count=$word_count
-  if [[ $initial_count =~ ^[0-9]+$ ]]; then
-    placement_count=$initial_count
-  fi
-  write_filler "$prompt" "$placement_count" "$marker_a" "$marker_b" "$marker_c"
-  printf ' Return all three sentinels exactly.' >> "$prompt"
-  write_tokenize_payload "$model" "$prompt" "$payload"
-  if request_expect_2xx POST /v1/tokenize "$payload" "$tokenize_response"; then
-    final_count=$(token_count_from "$tokenize_response" || true)
-  else
-    final_count=''
-  fi
-  if [[ $final_count =~ ^[0-9]+$ ]] && (( final_count < tier && final_count >= tier * 95 / 100 )); then
-    tokens_ok=1
-    record_body_result context "$model" /v1/tokenize final PASS "$tokenize_response" - "$final_count" "$tier" -
-  else
-    record_body_result context "$model" /v1/tokenize final BLOCKED "$tokenize_response" - "${final_count:--}" "$tier" context_window_not_measured
-  fi
-
-  jq -n --arg model "$model" --rawfile prompt "$prompt" --argjson tier "$tier" '
-    {model:$model,stream:false,keep_alive:0,think:false,options:{num_ctx:$tier,temperature:0},messages:[{role:"user",content:$prompt}]}
-  ' > "$payload"
-  if request_context_with_evidence "$label" "$payload" "$response" && assert_normal_native_completion "$response" && jq -e --arg a "$marker_a" --arg b "$marker_b" --arg c "$marker_c" '(.message.content | contains($a) and contains($b) and contains($c))' "$response" >/dev/null; then
-    execution_ok=1
-  fi
-
-  jq -n --arg model "$model" '{name:$model}' > "$show_payload"
-  if request_expect_2xx POST /api/show "$show_payload" "$show_response" && jq -e --argjson tier "$tier" '.model_info.general.context_length == $tier' "$show_response" >/dev/null; then
-    context_ok=1
-  fi
-  if capture_context_evidence "$label" "$tier"; then
-    evidence_ok=1
-  fi
-
-  if context_pass_allowed "$execution_ok" "$context_ok" "$evidence_ok" "$tokens_ok"; then
-    record_body_result context "$model" /api/chat execution PASS "$response" - "${final_count:--}" "$tier" -
-    record_body_result context "$model" /api/show effective_context PASS "$show_response" - - "$tier" -
-  elif (( tier == 32768 )) && explicit_24gib_envelope "$label" "$response"; then
-    record_body_result context "$model" /api/chat execution OUTSIDE-ENVELOPE "$response" - "${final_count:--}" "$tier" vram_24gib_envelope
-    record_body_result context "$model" /api/show effective_context OUTSIDE-ENVELOPE "$show_response" - - "$tier" vram_24gib_envelope
-  else
-    if (( tokens_ok == 0 )); then
-      record_body_result context "$model" /api/chat execution BLOCKED "$response" - "${final_count:--}" "$tier" tokenization_unverified
-      record_body_result context "$model" /api/show effective_context BLOCKED "$show_response" - - "$tier" tokenization_unverified
-    else
-      record_body_result context "$model" /api/chat execution BLOCKED "$response" - "${final_count:--}" "$tier" context_evidence_missing
-      record_body_result context "$model" /api/show effective_context BLOCKED "$show_response" - - "$tier" context_evidence_missing
-    fi
-  fi
-}
-
 gate_contexts() {
-  local model tier_name tier
-  if ! verify_exclusive_runtime; then
-    for model in 'qwen3.6:27b' 'gpt-oss:20b'; do
-      for tier_name in 8k 10k 32k; do
-        record_context_session_block "${model}-${tier_name}" "$tier_name" exclusive_session_unavailable
-      done
-    done
-    return 0
-  fi
+  local model tier_name
   for model in 'qwen3.6:27b' 'gpt-oss:20b'; do
     for tier_name in 8k 10k 32k; do
-      case $tier_name in
-        8k) tier=8192 ;;
-        10k) tier=10240 ;;
-        32k) tier=32768 ;;
-      esac
-      gate_context_tier "$model" "$tier_name" "$tier"
+      record_context_session_block "${model}-${tier_name}" "$tier_name" request_association_unavailable
     done
   done
 }
@@ -1324,6 +777,7 @@ run_helper_regression_checks() {
   local filler="$tmp_root/self-test-filler.txt" numeric_vectors="$tmp_root/self-test-numeric-vectors.json"
   local non_numeric_vectors="$tmp_root/self-test-non-numeric-vectors.json" stop_body="$tmp_root/self-test-stop.json"
   local context_label='self-test-context' active_stream="$tmp_root/self-test-active.ndjson"
+  local context_results="$tmp_root/self-test-context-results.tsv" context_output="$tmp_root/self-test-context-output.txt"
   local completed_stream="$tmp_root/self-test-completed.ndjson" active_pid completed_pid
 
   write_native_structured_payload 'self-test-model' json "$native_payload"
@@ -1359,53 +813,40 @@ run_helper_regression_checks() {
   printf '%s\n' '{"done":true,"done_reason":"stop","message":{"content":"BEFORE_STOP"}}' > "$stop_body"
   assert_stop_completion "$stop_body" '<STOP_MARKER>' BEFORE_STOP AFTER_STOP || return 1
 
-  printf '%s\n' '2026-08-27T00:00:00Z backend n_ctx = 8192' > "$tmp_root/$context_label-log-before.txt"
-  printf '%s\n' '2026-08-27T00:00:00Z backend n_ctx = 8192' > "$tmp_root/$context_label-log-after.txt"
-  printf '%s\n' captured > "$tmp_root/$context_label-snapshot-before.ok"
-  printf '%s\n' captured > "$tmp_root/$context_label-snapshot-after.ok"
-  printf '%s\n' '24576 MiB, 1024 MiB' > "$tmp_root/$context_label-gpu-before.txt"
-  printf '%s\n' '24576 MiB, 2048 MiB' > "$tmp_root/$context_label-gpu-active.txt"
-  printf '%s\n' '24576 MiB, 1024 MiB' > "$tmp_root/$context_label-gpu-after.txt"
+  # A serialized external request can append this otherwise valid exact-tier
+  # line. Without a runtime-issued request ID, it must remain unassociated.
+  printf '%s\n' '2026-08-27T00:00:00Z backend n_ctx = 8192' \
+    '2026-08-27T00:00:01Z concurrent backend n_ctx = 8192' > "$tmp_root/$context_label-log-after.txt"
+  if capture_context_evidence "$context_label" 8192; then
+    return 1
+  fi
+
+  # An unrelated request can grow a valid allocation owned by the same
+  # long-lived container PID. PID ownership is not request ownership.
   printf '%s\n' '1234, 1024 MiB' > "$tmp_root/$context_label-gpu-apps-before.txt"
   printf '%s\n' '1234, 2048 MiB' > "$tmp_root/$context_label-gpu-apps-active.txt"
-  printf '%s\n' '1234, 1024 MiB' > "$tmp_root/$context_label-gpu-apps-after.txt"
-  printf '%s\n' PID 1234 > "$tmp_root/$context_label-process-before.txt"
   printf '%s\n' PID 1234 > "$tmp_root/$context_label-process-active.txt"
-  printf '%s\n' PID 1234 > "$tmp_root/$context_label-process-after.txt"
-  : > "$tmp_root/$context_label-gpu-active-violations.txt"
-  printf '%s\n' 0 > "$tmp_root/$context_label-api-before.txt"
-  printf '%s\n' 2 > "$tmp_root/$context_label-api-active.txt"
-  printf '%s\n' 0 > "$tmp_root/$context_label-api-after.txt"
   if capture_context_evidence "$context_label" 8192; then
     return 1
   fi
-  printf '%s\n' '2026-08-27T00:00:01Z concurrent backend n_ctx = 8192' >> "$tmp_root/$context_label-log-after.txt"
-  if capture_context_evidence "$context_label" 8192; then
+
+  printf 'gate\tmodel\troute\tattempt\tstatus\tlatency_ms\tresponse_keys\tvector_dimensions\ttoken_count\teffective_context\terror_class\n' > "$context_results"
+  tsv_summary=$context_results
+  blocked_count=0
+  outside_envelope_count=0
+  gate_contexts > "$context_output"
+  awk -F '\t' '
+    NR == 1 { next }
+    {
+      rows++
+      if ($1 != "context" || $5 != "BLOCKED" || $11 != "request_association_unavailable") invalid=1
+    }
+    END { exit (rows == 12 && !invalid) ? 0 : 1 }
+  ' "$context_results" || return 1
+  [[ $blocked_count == 12 && $outside_envelope_count == 0 ]] || return 1
+  if grep -Eq '^((PASS)|(OUTSIDE-ENVELOPE)) context ' "$context_output"; then
     return 1
   fi
-  printf '%s\n' 1 > "$tmp_root/$context_label-api-active.txt"
-  printf '%s\n' '2026-08-27T00:00:00Z backend n_ctx = 8192' \
-    '2026-08-27T00:00:01Z backend n_ctx = 8192' > "$tmp_root/$context_label-log-after.txt"
-  capture_context_evidence "$context_label" 8192 || return 1
-  printf '%s\n' '5678, 2048 MiB' > "$tmp_root/$context_label-gpu-apps-active.txt"
-  if capture_context_evidence "$context_label" 8192; then
-    return 1
-  fi
-  printf '%s\n' '1234, 1024 MiB' > "$tmp_root/$context_label-gpu-apps-active.txt"
-  printf '%s\n' '24576 MiB, 1024 MiB' > "$tmp_root/$context_label-gpu-active.txt"
-  if capture_context_evidence "$context_label" 8192; then
-    return 1
-  fi
-  printf '%s\n' '1234, 2048 MiB' > "$tmp_root/$context_label-gpu-apps-active.txt"
-  printf '%s\n' '24576 MiB, 2048 MiB' > "$tmp_root/$context_label-gpu-active.txt"
-  printf '%s\n' 'rotated log n_ctx = 8192' > "$tmp_root/$context_label-log-after.txt"
-  if capture_context_evidence "$context_label" 8192; then
-    return 1
-  fi
-  if context_pass_allowed 1 1 1 0; then
-    return 1
-  fi
-  context_pass_allowed 1 1 1 1 || return 1
 
   printf '%s\n' '{"done":false,"message":{"content":"partial"}}' > "$active_stream"
   sleep 30 &
