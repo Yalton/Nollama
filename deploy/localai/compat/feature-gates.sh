@@ -441,69 +441,138 @@ token_count_from() {
   jq -r 'if (.tokens | type) == "array" then (.tokens | length) else empty end' "$body"
 }
 
-context_request_started_at() {
-  local timestamp
-  timestamp=$(date -u +%s.%N)
-  if [[ $timestamp =~ ^[0-9]+\.[0-9]+$ ]]; then
-    CONTEXT_LOG_SINCE=$timestamp
-  else
-    CONTEXT_LOG_SINCE=${timestamp%%.*}
+capture_context_log_snapshot() {
+  local label=$1 phase=$2 output="$tmp_root/$label-log-$phase.txt"
+  if ! command -v docker >/dev/null 2>&1; then
+    : > "$output"
+    return 1
   fi
-  CONTEXT_REQUEST_SCOPE="${CONTEXT_LOG_SINCE//./}-${BASHPID}-${RANDOM}"
+  if docker logs --timestamps "$container_name" > "$output" 2>>"$tmp_root/curl-errors"; then
+    return 0
+  fi
+  : > "$output"
+  return 1
+}
+
+capture_context_gpu_snapshot() {
+  local label=$1 phase=$2 gpu_output="$tmp_root/$label-gpu-$phase.txt" apps_output="$tmp_root/$label-gpu-apps-$phase.txt"
+  if ! command -v nvidia-smi >/dev/null 2>&1; then
+    : > "$gpu_output"
+    : > "$apps_output"
+    return 1
+  fi
+  if ! nvidia-smi --query-gpu=memory.total,memory.used --format=csv,noheader > "$gpu_output" 2>/dev/null; then
+    : > "$gpu_output"
+    : > "$apps_output"
+    return 1
+  fi
+  if ! nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader > "$apps_output" 2>/dev/null; then
+    : > "$apps_output"
+    return 1
+  fi
+  return 0
+}
+
+capture_context_baseline() {
+  local label=$1 status=0 marker="$tmp_root/$label-snapshot-before.ok"
+  if ! capture_context_log_snapshot "$label" before; then status=1; fi
+  if ! capture_context_gpu_snapshot "$label" before; then status=1; fi
+  if (( status == 0 )); then printf '%s\n' captured > "$marker"; else : > "$marker"; fi
+  return "$status"
+}
+
+capture_context_post() {
+  local label=$1 status=0 marker="$tmp_root/$label-snapshot-after.ok"
+  if ! capture_context_log_snapshot "$label" after; then status=1; fi
+  if ! capture_context_gpu_snapshot "$label" after; then status=1; fi
+  if (( status == 0 )); then printf '%s\n' captured > "$marker"; else : > "$marker"; fi
+  return "$status"
+}
+
+parse_context_log_delta() {
+  local delta=$1 evidence=$2
+  awk '
+    {
+      line=tolower($0)
+      if (line ~ /oom|out of memory|cuda.*alloc|kv.*(fail|alloc)/) {
+        print "backend_context_allocation_oom"
+        next
+      }
+      if (line ~ /cpu.*(fallback|spill)|spill.*cpu|host memory/) {
+        print "backend_context_cpu_spill"
+        next
+      }
+      if (line !~ /n_ctx|context/) {
+        next
+      }
+      if (line ~ /n_ctx/) {
+        term_pos=index(line, "n_ctx")
+        value=substr(line, term_pos + length("n_ctx"))
+        sub(/^[^0-9]*/, "", value)
+        if (match(value, /^[0-9]+/)) print "backend_context_n_ctx=" substr(value, RSTART, RLENGTH)
+      } else {
+        term_pos=index(line, "context")
+        value=substr(line, term_pos + length("context"))
+        sub(/^[^0-9]*/, "", value)
+        if (match(value, /^[0-9]+/)) print "backend_context_context=" substr(value, RSTART, RLENGTH)
+      }
+    }
+  ' "$delta" > "$evidence"
+}
+
+gpu_snapshot_numeric() {
+  local snapshot=$1
+  awk -F, '
+    {
+      total=$1
+      used=$2
+      gsub(/[^0-9]/, "", total)
+      gsub(/[^0-9]/, "", used)
+      if ($1 ~ /MiB/ && $2 ~ /MiB/ && total ~ /^[0-9]+$/ && used ~ /^[0-9]+$/) found=1
+    }
+    END { exit found ? 0 : 1 }
+  ' "$snapshot"
 }
 
 capture_context_evidence() {
-  local label=$1 since=$2 scope=$3
-  local until log_file="$tmp_root/$label-context.log" smi_file="$tmp_root/$label-nvidia-smi.txt"
-  until=$(date -u +%s.%N)
-  if command -v docker >/dev/null 2>&1; then
-    docker logs --timestamps --since="$since" --until="$until" "$container_name" 2>/dev/null | awk -v scope="$scope" '
-      {
-        timestamp=$1
-        line=tolower($0)
-        if (line !~ /n_ctx|context|kv/) {
-          next
-        } else if (line ~ /oom|out of memory|cuda.*alloc|kv.*(fail|alloc)/) {
-          print "scope=" scope " timestamp=" timestamp " backend_context_allocation_oom"
-        } else if (line ~ /cpu.*(fallback|spill)|spill.*cpu|host memory/) {
-          print "scope=" scope " timestamp=" timestamp " backend_context_cpu_spill"
-        } else if (line ~ /n_ctx/) {
-          term_pos=index(line, "n_ctx")
-          value=substr(line, term_pos + length("n_ctx"))
-          sub(/^[^0-9]*/, "", value)
-          if (match(value, /^[0-9]+/)) print "scope=" scope " timestamp=" timestamp " backend_context_n_ctx=" substr(value, RSTART, RLENGTH)
-        } else if (line ~ /context/) {
-          term_pos=index(line, "context")
-          value=substr(line, term_pos + length("context"))
-          sub(/^[^0-9]*/, "", value)
-          if (match(value, /^[0-9]+/)) print "scope=" scope " timestamp=" timestamp " backend_context_context=" substr(value, RSTART, RLENGTH)
-        } else {
-          next
-        }
-      }
-    ' > "$log_file" || :
-  else
-    : > "$log_file"
-  fi
-  if command -v nvidia-smi >/dev/null 2>&1; then
-    nvidia-smi --query-gpu=memory.total,memory.used --format=csv,noheader > "$smi_file" 2>/dev/null || :
-    nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader >> "$smi_file" 2>/dev/null || :
-  else
-    : > "$smi_file"
-  fi
-}
+  local label=$1 tier=$2
+  local before="$tmp_root/$label-log-before.txt" after="$tmp_root/$label-log-after.txt"
+  local delta="$tmp_root/$label-log-new.txt" evidence="$tmp_root/$label-context.log"
+  local before_size after_size
 
-context_evidence_present() {
-  local label=$1 tier=$2 scope=$3
-  [[ -s $tmp_root/$label-context.log && -s $tmp_root/$label-nvidia-smi.txt ]] || return 1
-  grep -Eq "^scope=${scope} timestamp=[^[:space:]]+ backend_context_(n_ctx|context)=${tier}$" "$tmp_root/$label-context.log" || return 1
-  grep -Eq "^scope=${scope} timestamp=[^[:space:]]+ backend_context_allocation_oom$" "$tmp_root/$label-context.log" && return 1
-  grep -Eq "^scope=${scope} timestamp=[^[:space:]]+ backend_context_cpu_spill$" "$tmp_root/$label-context.log" && return 1
-  awk -F= -v expected="$tier" -v scope="$scope" '
-    $0 ~ ("^scope=" scope " timestamp=[^[:space:]]+ backend_context_(n_ctx|context)=") && $NF != expected { mismatch=1 }
+  [[ -s $tmp_root/$label-snapshot-before.ok && -s $tmp_root/$label-snapshot-after.ok ]] || return 1
+  [[ -f $before && -f $after ]] || return 1
+  before_size=$(wc -c < "$before")
+  after_size=$(wc -c < "$after")
+  if (( after_size < before_size )); then
+    : > "$evidence"
+    return 1
+  fi
+  if (( before_size > 0 )) && ! cmp -n "$before_size" "$before" "$after" >/dev/null 2>&1; then
+    : > "$evidence"
+    return 1
+  fi
+  if (( after_size <= before_size )); then
+    : > "$evidence"
+    return 1
+  fi
+  if ! tail -c "+$((before_size + 1))" "$after" > "$delta"; then
+    : > "$evidence"
+    return 1
+  fi
+  [[ -s $delta ]] || { : > "$evidence"; return 1; }
+  parse_context_log_delta "$delta" "$evidence"
+
+  [[ -s $evidence ]] || return 1
+  grep -Eq "^backend_context_(n_ctx|context)=${tier}$" "$evidence" || return 1
+  grep -Eq '^backend_context_allocation_oom$' "$evidence" && return 1
+  grep -Eq '^backend_context_cpu_spill$' "$evidence" && return 1
+  awk -F= -v expected="$tier" '
+    /^backend_context_(n_ctx|context)=/ && $2 != expected { mismatch=1 }
     END { exit mismatch ? 1 : 0 }
-  ' "$tmp_root/$label-context.log" || return 1
-  [[ -s $tmp_root/$label-nvidia-smi.txt ]]
+  ' "$evidence" || return 1
+  [[ -s $tmp_root/$label-gpu-before.txt && -s $tmp_root/$label-gpu-after.txt ]] || return 1
+  gpu_snapshot_numeric "$tmp_root/$label-gpu-after.txt"
 }
 
 context_pass_allowed() {
@@ -515,14 +584,15 @@ explicit_24gib_envelope() {
   local label=$1 body=$2
   grep -Eqi 'backend_context_allocation_oom|out of memory|cuda.*alloc|kv.*(fail|alloc)|oom' \
     "$tmp_root/$label-context.log" "$body" 2>/dev/null || return 1
+  gpu_snapshot_numeric "$tmp_root/$label-gpu-after.txt" || return 1
   awk -F, '
-    /MiB/ {
+    {
       value=$1
       gsub(/[^0-9]/, "", value)
       if (value >= 23000 && value <= 25000) found=1
     }
     END { exit found ? 0 : 1 }
-  ' "$tmp_root/$label-nvidia-smi.txt"
+  ' "$tmp_root/$label-gpu-after.txt"
 }
 
 gate_embeddings() {
@@ -773,17 +843,17 @@ gate_context_tier() {
   jq -n --arg model "$model" --rawfile prompt "$prompt" --argjson tier "$tier" '
     {model:$model,stream:false,think:false,options:{num_ctx:$tier,temperature:0},messages:[{role:"user",content:$prompt}]}
   ' > "$payload"
-  context_request_started_at
+  capture_context_baseline "$label" || :
   if request_expect_2xx POST /api/chat "$payload" "$response" && assert_normal_native_completion "$response" && jq -e --arg a "$marker_a" --arg b "$marker_b" --arg c "$marker_c" '(.message.content | contains($a) and contains($b) and contains($c))' "$response" >/dev/null; then
     execution_ok=1
   fi
-  capture_context_evidence "$label" "$CONTEXT_LOG_SINCE" "$CONTEXT_REQUEST_SCOPE"
+  capture_context_post "$label" || :
 
   jq -n --arg model "$model" '{name:$model}' > "$show_payload"
   if request_expect_2xx POST /api/show "$show_payload" "$show_response" && jq -e --argjson tier "$tier" '.model_info.general.context_length == $tier' "$show_response" >/dev/null; then
     context_ok=1
   fi
-  if context_evidence_present "$label" "$tier" "$CONTEXT_REQUEST_SCOPE"; then
+  if capture_context_evidence "$label" "$tier"; then
     evidence_ok=1
   fi
 
@@ -975,11 +1045,27 @@ run_helper_regression_checks() {
   printf '%s\n' '{"done":true,"done_reason":"stop","message":{"content":"BEFORE_STOP"}}' > "$stop_body"
   assert_stop_completion "$stop_body" '<STOP_MARKER>' BEFORE_STOP AFTER_STOP || return 1
 
-  printf '%s\n' "scope=$context_scope timestamp=2026-08-27T00:00:00Z backend_context_n_ctx=8192" > "$tmp_root/$context_label-context.log"
-  printf '%s\n' '24576 MiB, 1024 MiB' > "$tmp_root/$context_label-nvidia-smi.txt"
-  context_evidence_present "$context_label" 8192 "$context_scope" || return 1
-  printf '%s\n' 'scope=stale-request timestamp=2026-08-27T00:00:00Z backend_context_n_ctx=8192' > "$tmp_root/$context_label-context.log"
-  if context_evidence_present "$context_label" 8192 "$context_scope"; then
+  printf '%s\n' '2026-08-27T00:00:00Z backend n_ctx = 8192' > "$tmp_root/$context_label-log-before.txt"
+  printf '%s\n' '2026-08-27T00:00:00Z backend n_ctx = 8192' > "$tmp_root/$context_label-log-after.txt"
+  printf '%s\n' captured > "$tmp_root/$context_label-snapshot-before.ok"
+  printf '%s\n' captured > "$tmp_root/$context_label-snapshot-after.ok"
+  printf '%s\n' '24576 MiB, 1024 MiB' > "$tmp_root/$context_label-gpu-before.txt"
+  printf '%s\n' '24576 MiB, 2048 MiB' > "$tmp_root/$context_label-gpu-after.txt"
+  printf '%s\n' '1234, 1024 MiB' > "$tmp_root/$context_label-gpu-apps-before.txt"
+  printf '%s\n' '1234, 2048 MiB' > "$tmp_root/$context_label-gpu-apps-after.txt"
+  if capture_context_evidence "$context_label" 8192; then
+    return 1
+  fi
+  printf '%s\n' '2026-08-27T00:00:00Z backend n_ctx = 8192' \
+    '2026-08-27T00:00:01Z backend n_ctx = 8192' >> "$tmp_root/$context_label-log-after.txt"
+  capture_context_evidence "$context_label" 8192 || return 1
+  printf '%s\n' '1234, 2048 MiB' > "$tmp_root/$context_label-gpu-after.txt"
+  if capture_context_evidence "$context_label" 8192; then
+    return 1
+  fi
+  printf '%s\n' '24576 MiB, 2048 MiB' > "$tmp_root/$context_label-gpu-after.txt"
+  printf '%s\n' 'rotated log n_ctx = 8192' > "$tmp_root/$context_label-log-after.txt"
+  if capture_context_evidence "$context_label" 8192; then
     return 1
   fi
   if context_pass_allowed 1 1 1 0; then
