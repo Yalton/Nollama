@@ -3,12 +3,16 @@
 # deliberately confined to a temporary directory and are removed on exit.
 set -euo pipefail
 
-if (( $# != 1 )); then
+if [[ ${1:-} == --self-test ]]; then
+  self_test=1
+elif (( $# != 1 )); then
   printf 'usage: %s BASE_URL\n' "$0" >&2
   exit 64
+else
+  self_test=0
 fi
 
-base_url=$(printf '%s' "$1" | sed 's:/*$::')
+base_url=$(printf '%s' "${1:-}" | sed 's:/*$::')
 curl_max_time=${CURL_MAX_TIME:-600}
 results_dir=${RESULTS_DIR:-"$PWD/localai-feature-gates-results"}
 container_name=${CONTAINER_NAME:-localai-compat}
@@ -29,12 +33,14 @@ for required_command in curl jq convert base64 awk; do
   }
 done
 
-mkdir -p "$results_dir"
-run_id=$(date -u +%Y%m%dT%H%M%SZ)
-tsv_summary="$results_dir/compat-feature-gates-$run_id.tsv"
-json_summary="$results_dir/compat-feature-gates-$run_id.json"
-printf 'gate\tmodel\troute\tattempt\tstatus\tlatency_ms\tresponse_keys\tvector_dimensions\ttoken_count\teffective_context\terror_class\n' \
-  > "$tsv_summary"
+if (( self_test == 0 )); then
+  mkdir -p "$results_dir"
+  run_id=$(date -u +%Y%m%dT%H%M%SZ)
+  tsv_summary="$results_dir/compat-feature-gates-$run_id.tsv"
+  json_summary="$results_dir/compat-feature-gates-$run_id.json"
+  printf 'gate\tmodel\troute\tattempt\tstatus\tlatency_ms\tresponse_keys\tvector_dimensions\ttoken_count\teffective_context\terror_class\n' \
+    > "$tsv_summary"
+fi
 
 blocked_count=0
 outside_envelope_count=0
@@ -193,6 +199,76 @@ assert_normal_openai_completion() {
     "$body" >/dev/null
 }
 
+assert_stop_completion() {
+  local body=$1 marker=$2 before_marker=$3 after_marker=$4
+  jq -e --arg marker "$marker" --arg before_marker "$before_marker" --arg after_marker "$after_marker" '
+    (.done == true) and (.done_reason == "stop") and
+    (.message.content | type == "string") and
+    (.message.content | contains($before_marker)) and
+    ((.message.content | contains($marker)) | not) and
+    ((.message.content | contains($after_marker)) | not)
+  ' "$body" >/dev/null
+}
+
+assert_numeric_vectors() {
+  local body=$1 shape=$2 expected_vectors=$3
+  jq -e --arg shape "$shape" --argjson expected_vectors "$expected_vectors" '
+    (if $shape == "embeddings" then .embeddings
+     elif $shape == "legacy" then [.embedding]
+     else [.data[0].embedding]
+     end) as $vectors |
+    (($vectors | type == "array") and
+     ($vectors | length == $expected_vectors) and
+     ($vectors | all(.[]; type == "array" and length == 1024 and all(.[]; type == "number"))))
+  ' "$body" >/dev/null
+}
+
+stream_request_is_active() {
+  local pid=$1 body=$2 line
+  kill -0 "$pid" 2>/dev/null || return 1
+  [[ -s $body ]] || return 1
+  while IFS= read -r line; do
+    jq -e '.done != true' <<<"$line" >/dev/null 2>&1 && return 0
+  done < "$body"
+  return 1
+}
+
+wait_for_active_stream() {
+  local pid=$1 body=$2 deadline=$((SECONDS + 30))
+  while (( SECONDS < deadline )); do
+    if stream_request_is_active "$pid" "$body"; then
+      return 0
+    fi
+    kill -0 "$pid" 2>/dev/null || return 1
+    sleep 0.2
+  done
+  return 1
+}
+
+cancel_stream_request() {
+  local pid=$1 body=$2 wait_rc
+  CANCELLATION_ACTIVE=0
+  CANCELLATION_SENT=0
+  CANCELLATION_TERMINATED=0
+  if stream_request_is_active "$pid" "$body"; then
+    CANCELLATION_ACTIVE=1
+  fi
+  if (( CANCELLATION_ACTIVE == 1 )) && kill -TERM "$pid" 2>/dev/null; then
+    CANCELLATION_SENT=1
+  fi
+  if (( CANCELLATION_SENT == 1 )); then
+    if wait "$pid" 2>/dev/null; then
+      wait_rc=0
+    else
+      wait_rc=$?
+    fi
+    if (( wait_rc != 0 )); then
+      CANCELLATION_TERMINATED=1
+    fi
+  fi
+  (( CANCELLATION_ACTIVE == 1 && CANCELLATION_SENT == 1 && CANCELLATION_TERMINATED == 1 ))
+}
+
 write_native_tool_payload() {
   local model=$1 output=$2
   jq -n --arg model "$model" '
@@ -286,8 +362,8 @@ write_native_structured_payload() {
       {model:$model,stream:false,think:false,format:$schema,options:{temperature:0},messages:[{role:"user",content:"Return the required JSON object."}]}
     ' > "$output"
   else
-    jq -n --arg model "$model" '
-      {model:$model,stream:false,think:false,format:"json",options:{temperature:0},messages:[{role:"user",content:"Return exactly {\\"answer\\":\\"OK\\",\\"count\\":42}."}]}
+    jq -n --arg model "$model" --arg instruction 'Return exactly {"answer":"OK","count":42}.' '
+      {model:$model,stream:false,think:false,format:"json",options:{temperature:0},messages:[{role:"user",content:$instruction}]}
     ' > "$output"
   fi
 }
@@ -299,8 +375,8 @@ write_openai_structured_payload() {
       {model:$model,stream:false,temperature:0,messages:[{role:"user",content:"Return the required JSON object."}],response_format:{type:"json_schema",json_schema:{name:"answer_count",strict:true,schema:$schema}}}
     ' > "$output"
   else
-    jq -n --arg model "$model" '
-      {model:$model,stream:false,temperature:0,messages:[{role:"user",content:"Return exactly {\\"answer\\":\\"OK\\",\\"count\\":42}."}],response_format:{type:"json_object"}}
+    jq -n --arg model "$model" --arg instruction 'Return exactly {"answer":"OK","count":42}.' '
+      {model:$model,stream:false,temperature:0,messages:[{role:"user",content:$instruction}],response_format:{type:"json_object"}}
     ' > "$output"
   fi
 }
@@ -340,15 +416,19 @@ assert_vision_answer() {
 
 write_filler() {
   local output=$1 word_count=$2 marker_a=$3 marker_b=$4 marker_c=$5
-  local first=$((word_count * 5 / 100)) middle=$((word_count * 45 / 100)) last=$((word_count - first - middle))
-  local index
+  local first middle third tail index
+  first=$((word_count * 5 / 100))
+  middle=$((word_count * 45 / 100))
+  third=$((word_count * 45 / 100))
+  tail=$((word_count - first - middle - third))
   : > "$output"
   for ((index = 0; index < first; index++)); do printf ' filler' >> "$output"; done
   printf ' %s' "$marker_a" >> "$output"
   for ((index = 0; index < middle; index++)); do printf ' filler' >> "$output"; done
   printf ' %s' "$marker_b" >> "$output"
-  for ((index = 0; index < last; index++)); do printf ' filler' >> "$output"; done
+  for ((index = 0; index < third; index++)); do printf ' filler' >> "$output"; done
   printf ' %s' "$marker_c" >> "$output"
+  for ((index = 0; index < tail; index++)); do printf ' filler' >> "$output"; done
 }
 
 write_tokenize_payload() {
@@ -361,19 +441,44 @@ token_count_from() {
   jq -r 'if (.tokens | type) == "array" then (.tokens | length) else empty end' "$body"
 }
 
+context_request_started_at() {
+  local timestamp
+  timestamp=$(date -u +%s.%N)
+  if [[ $timestamp =~ ^[0-9]+\.[0-9]+$ ]]; then
+    CONTEXT_LOG_SINCE=$timestamp
+  else
+    CONTEXT_LOG_SINCE=${timestamp%%.*}
+  fi
+  CONTEXT_REQUEST_SCOPE="${CONTEXT_LOG_SINCE//./}-${BASHPID}-${RANDOM}"
+}
+
 capture_context_evidence() {
-  local label=$1
-  local log_file="$tmp_root/$label-context.log" smi_file="$tmp_root/$label-nvidia-smi.txt"
+  local label=$1 since=$2 scope=$3
+  local until log_file="$tmp_root/$label-context.log" smi_file="$tmp_root/$label-nvidia-smi.txt"
+  until=$(date -u +%s.%N)
   if command -v docker >/dev/null 2>&1; then
-    docker logs "$container_name" 2>/dev/null | awk '
-      /n_ctx|context|KV/ {
+    docker logs --timestamps --since="$since" --until="$until" "$container_name" 2>/dev/null | awk -v scope="$scope" '
+      {
+        timestamp=$1
         line=tolower($0)
-        if (line ~ /oom|out of memory|cuda.*alloc|kv.*(fail|alloc)/) {
-          print "backend_context_allocation_oom"
+        if (line !~ /n_ctx|context|kv/) {
+          next
+        } else if (line ~ /oom|out of memory|cuda.*alloc|kv.*(fail|alloc)/) {
+          print "scope=" scope " timestamp=" timestamp " backend_context_allocation_oom"
         } else if (line ~ /cpu.*(fallback|spill)|spill.*cpu|host memory/) {
-          print "backend_context_cpu_spill"
+          print "scope=" scope " timestamp=" timestamp " backend_context_cpu_spill"
+        } else if (line ~ /n_ctx/) {
+          term_pos=index(line, "n_ctx")
+          value=substr(line, term_pos + length("n_ctx"))
+          sub(/^[^0-9]*/, "", value)
+          if (match(value, /^[0-9]+/)) print "scope=" scope " timestamp=" timestamp " backend_context_n_ctx=" substr(value, RSTART, RLENGTH)
+        } else if (line ~ /context/) {
+          term_pos=index(line, "context")
+          value=substr(line, term_pos + length("context"))
+          sub(/^[^0-9]*/, "", value)
+          if (match(value, /^[0-9]+/)) print "scope=" scope " timestamp=" timestamp " backend_context_context=" substr(value, RSTART, RLENGTH)
         } else {
-          print "backend_context_allocation"
+          next
         }
       }
     ' > "$log_file" || :
@@ -389,16 +494,27 @@ capture_context_evidence() {
 }
 
 context_evidence_present() {
-  local label=$1
+  local label=$1 tier=$2 scope=$3
   [[ -s $tmp_root/$label-context.log && -s $tmp_root/$label-nvidia-smi.txt ]] || return 1
-  grep -Eqi 'n_ctx|context|KV' "$tmp_root/$label-context.log" || return 1
-  grep -Eqi 'cpu.*(fallback|spill)|spill.*cpu|host memory' "$tmp_root/$label-context.log" && return 1
-  grep -Eq '^[0-9]+,' "$tmp_root/$label-nvidia-smi.txt"
+  grep -Eq "^scope=${scope} timestamp=[^[:space:]]+ backend_context_(n_ctx|context)=${tier}$" "$tmp_root/$label-context.log" || return 1
+  grep -Eq "^scope=${scope} timestamp=[^[:space:]]+ backend_context_allocation_oom$" "$tmp_root/$label-context.log" && return 1
+  grep -Eq "^scope=${scope} timestamp=[^[:space:]]+ backend_context_cpu_spill$" "$tmp_root/$label-context.log" && return 1
+  awk -F= -v expected="$tier" -v scope="$scope" '
+    $0 ~ ("^scope=" scope " timestamp=[^[:space:]]+ backend_context_(n_ctx|context)=") && $NF != expected { mismatch=1 }
+    END { exit mismatch ? 1 : 0 }
+  ' "$tmp_root/$label-context.log" || return 1
+  [[ -s $tmp_root/$label-nvidia-smi.txt ]]
+}
+
+context_pass_allowed() {
+  local execution_ok=$1 context_ok=$2 evidence_ok=$3 tokens_ok=$4
+  (( execution_ok == 1 && context_ok == 1 && evidence_ok == 1 && tokens_ok == 1 ))
 }
 
 explicit_24gib_envelope() {
   local label=$1 body=$2
-  grep -Eqi 'out of memory|cuda.*alloc|kv.*(fail|alloc)|oom' "$tmp_root/$label-context.log" "$body" 2>/dev/null || return 1
+  grep -Eqi 'backend_context_allocation_oom|out of memory|cuda.*alloc|kv.*(fail|alloc)|oom' \
+    "$tmp_root/$label-context.log" "$body" 2>/dev/null || return 1
   awk -F, '
     /MiB/ {
       value=$1
@@ -415,7 +531,7 @@ gate_embeddings() {
   payload="$tmp_root/embed-modern-scalar.json"
   response="$tmp_root/embed-modern-scalar-response.json"
   jq -n --arg model "$model" '{model:$model,input:"redacted scalar embedding probe"}' > "$payload"
-  if request_expect_2xx POST /api/embed "$payload" "$response" && jq -e '(.embeddings | type == "array") and (.embeddings | length == 1) and (.embeddings[0] | type == "array" and length == 1024)' "$response" >/dev/null; then
+  if request_expect_2xx POST /api/embed "$payload" "$response" && assert_numeric_vectors "$response" embeddings 1; then
     record_body_result embeddings "$model" /api/embed 1 PASS "$response" 1024 - - -
   else
     record_body_result embeddings "$model" /api/embed 1 BLOCKED "$response" - - - "$(error_class "$response")"
@@ -424,7 +540,7 @@ gate_embeddings() {
   payload="$tmp_root/embed-modern-batch.json"
   response="$tmp_root/embed-modern-batch-response.json"
   jq -n --arg model "$model" '{model:$model,input:["redacted batch one","redacted batch two"]}' > "$payload"
-  if request_expect_2xx POST /api/embed "$payload" "$response" && jq -e '(.embeddings | type == "array" and length == 2 and all(.[]; type == "array" and length == 1024))' "$response" >/dev/null; then
+  if request_expect_2xx POST /api/embed "$payload" "$response" && assert_numeric_vectors "$response" embeddings 2; then
     record_body_result embeddings "$model" /api/embed 2 PASS "$response" '1024x2' - - -
   else
     record_body_result embeddings "$model" /api/embed 2 BLOCKED "$response" - - - "$(error_class "$response")"
@@ -433,7 +549,7 @@ gate_embeddings() {
   payload="$tmp_root/embed-legacy-scalar.json"
   response="$tmp_root/embed-legacy-scalar-response.json"
   jq -n --arg model "$model" '{model:$model,prompt:"redacted legacy embedding probe"}' > "$payload"
-  if request_expect_2xx POST /api/embeddings "$payload" "$response" && jq -e '(keys == ["embedding"]) and (.embedding | type == "array" and length == 1024)' "$response" >/dev/null; then
+  if request_expect_2xx POST /api/embeddings "$payload" "$response" && jq -e 'keys == ["embedding"]' "$response" >/dev/null && assert_numeric_vectors "$response" legacy 1; then
     record_body_result embeddings "$model" /api/embeddings 1 PASS "$response" 1024 - - -
   else
     record_body_result embeddings "$model" /api/embeddings 1 BLOCKED "$response" - - - "$(error_class "$response")"
@@ -442,7 +558,7 @@ gate_embeddings() {
   payload="$tmp_root/embed-openai-scalar.json"
   response="$tmp_root/embed-openai-scalar-response.json"
   jq -n --arg model "$model" '{model:$model,input:"redacted OpenAI embedding probe"}' > "$payload"
-  if request_expect_2xx POST /v1/embeddings "$payload" "$response" && jq -e '(.data | type == "array") and (.data | length == 1) and (.data[0].embedding | type == "array" and length == 1024)' "$response" >/dev/null; then
+  if request_expect_2xx POST /v1/embeddings "$payload" "$response" && assert_numeric_vectors "$response" openai 1; then
     record_body_result embeddings "$model" /v1/embeddings 1 PASS "$response" 1024 - - -
   else
     record_body_result embeddings "$model" /v1/embeddings 1 BLOCKED "$response" - - - "$(error_class "$response")"
@@ -617,9 +733,9 @@ gate_context_tier() {
   local base_model=$1 tier_name=$2 tier=$3 model="$base_model-$tier_name" label="${base_model//:/-}-$tier_name"
   local raw_prompt="$tmp_root/context-$label-raw.txt" prompt="$tmp_root/context-$label.txt"
   local payload="$tmp_root/context-$label.json" tokenize_response="$tmp_root/context-$label-tokenize.json"
-  local response="$tmp_root/context-$label-response.json" show_payload="$tmp_root/context-$label-show.json" show_response="$tmp_root/context-$label-show.json"
+  local response="$tmp_root/context-$label-response.json" show_payload="$tmp_root/context-$label-show.json" show_response="$tmp_root/context-$label-show-response.json"
   local initial_count final_count word_count placement_count marker_a="NEEDLE_A_${tier}" marker_b="NEEDLE_B_${tier}" marker_c="NEEDLE_C_${tier}"
-  local execution_ok=0 context_ok=0 evidence_ok=0
+  local execution_ok=0 context_ok=0 evidence_ok=0 tokens_ok=0
 
   word_count=$((tier * 96 / 100))
   write_filler "$raw_prompt" "$word_count" 'padding_a' 'padding_b' 'padding_c'
@@ -640,6 +756,7 @@ gate_context_tier() {
     placement_count=$initial_count
   fi
   write_filler "$prompt" "$placement_count" "$marker_a" "$marker_b" "$marker_c"
+  printf ' Return all three sentinels exactly.' >> "$prompt"
   write_tokenize_payload "$model" "$prompt" "$payload"
   if request_expect_2xx POST /v1/tokenize "$payload" "$tokenize_response"; then
     final_count=$(token_count_from "$tokenize_response" || true)
@@ -647,37 +764,43 @@ gate_context_tier() {
     final_count=''
   fi
   if [[ $final_count =~ ^[0-9]+$ ]] && (( final_count < tier && final_count >= tier * 95 / 100 )); then
+    tokens_ok=1
     record_body_result context "$model" /v1/tokenize final PASS "$tokenize_response" - "$final_count" "$tier" -
   else
     record_body_result context "$model" /v1/tokenize final BLOCKED "$tokenize_response" - "${final_count:--}" "$tier" context_window_not_measured
   fi
 
   jq -n --arg model "$model" --rawfile prompt "$prompt" --argjson tier "$tier" '
-    {model:$model,stream:false,think:false,options:{num_ctx:$tier,temperature:0},messages:[{role:"user",content:($prompt + " Return all three sentinels exactly.")}]}
+    {model:$model,stream:false,think:false,options:{num_ctx:$tier,temperature:0},messages:[{role:"user",content:$prompt}]}
   ' > "$payload"
-  capture_context_evidence "$label-before"
+  context_request_started_at
   if request_expect_2xx POST /api/chat "$payload" "$response" && assert_normal_native_completion "$response" && jq -e --arg a "$marker_a" --arg b "$marker_b" --arg c "$marker_c" '(.message.content | contains($a) and contains($b) and contains($c))' "$response" >/dev/null; then
     execution_ok=1
   fi
-  capture_context_evidence "$label-after"
+  capture_context_evidence "$label" "$CONTEXT_LOG_SINCE" "$CONTEXT_REQUEST_SCOPE"
 
   jq -n --arg model "$model" '{name:$model}' > "$show_payload"
   if request_expect_2xx POST /api/show "$show_payload" "$show_response" && jq -e --argjson tier "$tier" '.model_info.general.context_length == $tier' "$show_response" >/dev/null; then
     context_ok=1
   fi
-  if context_evidence_present "$label-after"; then
+  if context_evidence_present "$label" "$tier" "$CONTEXT_REQUEST_SCOPE"; then
     evidence_ok=1
   fi
 
-  if (( execution_ok == 1 && context_ok == 1 && evidence_ok == 1 )); then
+  if context_pass_allowed "$execution_ok" "$context_ok" "$evidence_ok" "$tokens_ok"; then
     record_body_result context "$model" /api/chat execution PASS "$response" - "${final_count:--}" "$tier" -
     record_body_result context "$model" /api/show effective_context PASS "$show_response" - - "$tier" -
-  elif (( tier == 32768 )) && explicit_24gib_envelope "$label-after" "$response"; then
+  elif (( tier == 32768 )) && explicit_24gib_envelope "$label" "$response"; then
     record_body_result context "$model" /api/chat execution OUTSIDE-ENVELOPE "$response" - "${final_count:--}" "$tier" vram_24gib_envelope
     record_body_result context "$model" /api/show effective_context OUTSIDE-ENVELOPE "$show_response" - - "$tier" vram_24gib_envelope
   else
-    record_body_result context "$model" /api/chat execution BLOCKED "$response" - "${final_count:--}" "$tier" context_evidence_missing
-    record_body_result context "$model" /api/show effective_context BLOCKED "$show_response" - - "$tier" context_evidence_missing
+    if (( tokens_ok == 0 )); then
+      record_body_result context "$model" /api/chat execution BLOCKED "$response" - "${final_count:--}" "$tier" tokenization_unverified
+      record_body_result context "$model" /api/show effective_context BLOCKED "$show_response" - - "$tier" tokenization_unverified
+    else
+      record_body_result context "$model" /api/chat execution BLOCKED "$response" - "${final_count:--}" "$tier" context_evidence_missing
+      record_body_result context "$model" /api/show effective_context BLOCKED "$show_response" - - "$tier" context_evidence_missing
+    fi
   fi
 }
 
@@ -696,7 +819,7 @@ gate_contexts() {
 }
 
 gate_discovery_and_survival() {
-  local route response payload stream_response stream_meta cancellation_pid
+  local route response payload stream_response cancellation_pid
   for route in / /api/version /api/tags /api/ps /v1/models; do
     response="$tmp_root/discovery-${route//\//_}.json"
     if request_expect_2xx GET "$route" /dev/null "$response" && jq -e 'type == "object"' "$response" >/dev/null; then
@@ -744,8 +867,8 @@ gate_discovery_and_survival() {
 
   payload="$tmp_root/stop.json"
   response="$tmp_root/stop-response.json"
-  jq -n --arg model 'qwen3.6:27b' '{model:$model,stream:false,think:false,options:{temperature:0,stop:["<STOP_MARKER>"]},messages:[{role:"user",content:"Respond briefly before <STOP_MARKER>."}]}' > "$payload"
-  if request_expect_2xx POST /api/chat "$payload" "$response" && assert_normal_native_completion "$response"; then
+  jq -n --arg model 'qwen3.6:27b' '{model:$model,stream:false,think:false,options:{temperature:0,stop:["<STOP_MARKER>"]},messages:[{role:"user",content:"Reply exactly BEFORE_STOP<STOP_MARKER>AFTER_STOP."}]}' > "$payload"
+  if request_expect_2xx POST /api/chat "$payload" "$response" && assert_stop_completion "$response" '<STOP_MARKER>' 'BEFORE_STOP' 'AFTER_STOP'; then
     record_body_result survival 'qwen3.6:27b' /api/chat stop PASS "$response" - - - -
   else
     record_body_result survival 'qwen3.6:27b' /api/chat stop BLOCKED "$response" - - - "$(error_class "$response")"
@@ -771,14 +894,17 @@ gate_discovery_and_survival() {
   curl -sS --connect-timeout 5 --max-time "$curl_max_time" -N -H 'Content-Type: application/json' \
     --data-binary "@$payload" -o "$stream_response" "$base_url/api/chat" 2>>"$tmp_root/curl-errors" &
   cancellation_pid=$!
-  sleep 1
-  kill "$cancellation_pid" 2>/dev/null || :
-  wait "$cancellation_pid" 2>/dev/null || :
-  response="$tmp_root/cancel-root-health.json"
-  if request_expect_2xx GET / /dev/null "$response"; then
-    record_body_result survival 'qwen3.6:27b' / cancellation PASS "$response" - - - -
+  HTTP_STATUS=000
+  HTTP_LATENCY_MS=0
+  if wait_for_active_stream "$cancellation_pid" "$stream_response" && cancel_stream_request "$cancellation_pid" "$stream_response"; then
+    response="$tmp_root/cancel-root-health.json"
+    if request_expect_2xx GET / /dev/null "$response"; then
+      record_body_result survival 'qwen3.6:27b' / cancellation PASS "$response" - - - -
+    else
+      record_body_result survival 'qwen3.6:27b' / cancellation BLOCKED "$response" - - - "$(error_class "$response")"
+    fi
   else
-    record_body_result survival 'qwen3.6:27b' / cancellation BLOCKED "$response" - - - "$(error_class "$response")"
+    record_body_result survival 'qwen3.6:27b' / cancellation BLOCKED "$stream_response" - - - cancellation_not_observed
   fi
 
   payload="$tmp_root/unknown-model.json"
@@ -808,6 +934,81 @@ gate_discovery_and_survival() {
     record_body_result errors 'mxbai-embed-large:latest' /api/embed invalid_input BLOCKED "$response" - - - "$(error_class "$response")"
   fi
 }
+
+run_helper_regression_checks() {
+  local native_payload="$tmp_root/self-test-native-json.json" openai_payload="$tmp_root/self-test-openai-json.json"
+  local filler="$tmp_root/self-test-filler.txt" numeric_vectors="$tmp_root/self-test-numeric-vectors.json"
+  local non_numeric_vectors="$tmp_root/self-test-non-numeric-vectors.json" stop_body="$tmp_root/self-test-stop.json"
+  local context_label='self-test-context' context_scope='fresh-request' active_stream="$tmp_root/self-test-active.ndjson"
+  local completed_stream="$tmp_root/self-test-completed.ndjson" active_pid completed_pid
+
+  write_native_structured_payload 'self-test-model' json "$native_payload"
+  jq -e '.format == "json" and .messages[0].content == "Return exactly {\"answer\":\"OK\",\"count\":42}."' "$native_payload" >/dev/null || return 1
+  write_openai_structured_payload 'self-test-model' json "$openai_payload"
+  jq -e '.response_format == {type:"json_object"} and .messages[0].content == "Return exactly {\"answer\":\"OK\",\"count\":42}."' "$openai_payload" >/dev/null || return 1
+
+  write_filler "$filler" 1000 NEEDLE_A NEEDLE_B NEEDLE_C
+  printf ' Return all three sentinels exactly.' >> "$filler"
+  awk '
+    {
+      total = NF
+      for (field = 1; field <= NF; field++) {
+        if ($field == "NEEDLE_A") a = field * 100 / total
+        if ($field == "NEEDLE_B") b = field * 100 / total
+        if ($field == "NEEDLE_C") c = field * 100 / total
+      }
+    }
+    END { exit !(a >= 3 && a <= 7 && b >= 48 && b <= 52 && c >= 93 && c <= 97) }
+  ' "$filler" || return 1
+
+  jq -n '[range(0; 1024)] as $vector | {embeddings:[$vector]}' > "$numeric_vectors"
+  assert_numeric_vectors "$numeric_vectors" embeddings 1 || return 1
+  jq -n '[range(0; 1024) | tostring] as $vector | {embeddings:[$vector]}' > "$non_numeric_vectors"
+  if assert_numeric_vectors "$non_numeric_vectors" embeddings 1; then
+    return 1
+  fi
+
+  printf '%s\n' '{"done":true,"done_reason":"stop","message":{"content":"ordinary completion"}}' > "$stop_body"
+  if assert_stop_completion "$stop_body" '<STOP_MARKER>' BEFORE_STOP AFTER_STOP; then
+    return 1
+  fi
+  printf '%s\n' '{"done":true,"done_reason":"stop","message":{"content":"BEFORE_STOP"}}' > "$stop_body"
+  assert_stop_completion "$stop_body" '<STOP_MARKER>' BEFORE_STOP AFTER_STOP || return 1
+
+  printf '%s\n' "scope=$context_scope timestamp=2026-08-27T00:00:00Z backend_context_n_ctx=8192" > "$tmp_root/$context_label-context.log"
+  printf '%s\n' '24576 MiB, 1024 MiB' > "$tmp_root/$context_label-nvidia-smi.txt"
+  context_evidence_present "$context_label" 8192 "$context_scope" || return 1
+  printf '%s\n' 'scope=stale-request timestamp=2026-08-27T00:00:00Z backend_context_n_ctx=8192' > "$tmp_root/$context_label-context.log"
+  if context_evidence_present "$context_label" 8192 "$context_scope"; then
+    return 1
+  fi
+  if context_pass_allowed 1 1 1 0; then
+    return 1
+  fi
+  context_pass_allowed 1 1 1 1 || return 1
+
+  printf '%s\n' '{"done":false,"message":{"content":"partial"}}' > "$active_stream"
+  sleep 30 &
+  active_pid=$!
+  cancel_stream_request "$active_pid" "$active_stream" || return 1
+  printf '%s\n' '{"done":true,"message":{"content":"complete"}}' > "$completed_stream"
+  sleep 30 &
+  completed_pid=$!
+  if stream_request_is_active "$completed_pid" "$completed_stream"; then
+    kill -TERM "$completed_pid" 2>/dev/null || :
+    wait "$completed_pid" 2>/dev/null || :
+    return 1
+  fi
+  kill -TERM "$completed_pid" 2>/dev/null || :
+  wait "$completed_pid" 2>/dev/null || :
+
+  printf '%s\n' 'helper regression checks: PASS'
+}
+
+if (( self_test == 1 )); then
+  run_helper_regression_checks
+  exit 0
+fi
 
 gate_embeddings
 gate_show_and_aliases
