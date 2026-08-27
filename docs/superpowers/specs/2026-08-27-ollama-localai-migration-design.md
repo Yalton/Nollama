@@ -42,16 +42,19 @@ LocalAI model files live in a dedicated directory and use checksum-verified sele
 - Set `LOCALAI_MAX_ACTIVE_BACKENDS=1`.
 - Enable the idle watchdog with a three-minute timeout.
 - Set chat model context to 32,768 tokens for the initial migration.
-- Keep LocalAI staging on private port `11435`; only the eventual front door may bind `0.0.0.0:11434`.
+- Keep LocalAI staging on private port `11435`; only the eventual front door may bind the verified LAN address `192.168.50.210:11434`.
 - Do not enable LocalAI authentication during this functional migration; current consumers have mixed authentication behavior. Authentication is a separate change.
 
-Initial staged models:
+Initial staged aliases cover every retained Ollama tag so a later port swap does
+not silently remove a currently discoverable model:
 
-- `qwen3.8:27b`
-- `qwen3-coder:30b`
-- `mxbai-embed-large:latest`
+- `qwen3.8:27b`, `qwen3.6:27b`, `qwen3-coder:30b`, and `gpt-oss:20b`
+- `mxbai-embed-large:latest`, `qwen3:14b`, `qwen3:32b`, and
+  `qwen3:32b-ctx10k`
+- `qwen3-vl:latest` and `llava:latest`
 
-Native compatibility tests additionally stage `qwen3:14b` and `qwen3-vl:latest` as required. No model is deleted during staging.
+The two approved Qwen2.5 Coder cleanup tags are intentionally excluded. No
+model is deleted during staging.
 
 ## Verification contract
 
@@ -88,7 +91,8 @@ Retain:
 - `qwen3.8:27b`, `qwen3.6:27b`, `qwen3-coder:30b`, and `gpt-oss:20b`.
 - `mxbai-embed-large:latest`.
 - `qwen3:14b`, because it is actively used and referenced by multiple applications.
-- `qwen3:32b-ctx10k`, because it has recent observed use.
+- `qwen3:32b` and `qwen3:32b-ctx10k`, because the tags remain part of the live
+  Ollama inventory and the latter has recent observed use.
 - `qwen3-vl:latest` and `llava:latest` until the vision replacement is verified.
 
 Approved cleanup target after staging and the rollback soak:

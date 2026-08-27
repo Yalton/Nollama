@@ -1,0 +1,25 @@
+name: "qwen3.8:27b"
+backend: llama-cpp
+
+parameters:
+  model: qwen3.8-27b.gguf
+
+mmproj: qwen3.8-27b-mmproj.gguf
+context_size: 32768
+threads: 12
+f16: true
+gpu_layers: 999
+
+known_usecases:
+  - chat
+  - vision
+known_input_modalities:
+  - text
+  - image
+
+options:
+  - use_jinja:true
+  - reasoning_format:auto
+  - mmproj_use_gpu:true
+  - spec_type:draft-mtp
+  - spec_n_max:4

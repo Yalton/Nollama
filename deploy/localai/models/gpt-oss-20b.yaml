@@ -1,0 +1,14 @@
+name: "gpt-oss:20b"
+backend: llama-cpp
+
+parameters:
+  model: gpt-oss-20b.gguf
+
+context_size: 32768
+threads: 12
+f16: true
+gpu_layers: 999
+
+options:
+  - use_jinja:true
+  - reasoning_format:auto

@@ -1,0 +1,11 @@
+name: "mxbai-embed-large:latest"
+backend: llama-cpp
+embeddings: true
+
+parameters:
+  model: mxbai-embed-large.gguf
+
+context_size: 512
+threads: 12
+f16: true
+gpu_layers: 999

@@ -1,0 +1,20 @@
+name: "qwen3:32b-ctx10k"
+backend: llama-cpp
+
+parameters:
+  model: qwen3-32b.gguf
+
+context_size: 10240
+threads: 12
+f16: true
+gpu_layers: 999
+
+options:
+  - use_jinja:true
+  - reasoning_format:auto
+  - repeat_penalty:1
+  - temperature:0.6
+  - top_k:20
+  - top_p:0.95
+  - stop:<|im_start|>
+  - stop:<|im_end|>

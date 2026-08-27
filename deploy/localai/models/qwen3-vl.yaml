@@ -1,0 +1,23 @@
+name: "qwen3-vl:latest"
+backend: llama-cpp
+
+parameters:
+  model: qwen3-vl.gguf
+
+context_size: 32768
+threads: 12
+f16: true
+gpu_layers: 999
+
+# The Ollama Qwen3-VL artifact contains the vision stack in the main GGUF;
+# unlike Qwen3.8, it has no separate projector blob in its manifest.
+known_usecases:
+  - chat
+  - vision
+known_input_modalities:
+  - text
+  - image
+
+options:
+  - use_jinja:true
+  - reasoning_format:auto

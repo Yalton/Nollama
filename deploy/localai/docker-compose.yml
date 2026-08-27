@@ -1,0 +1,42 @@
+services:
+  localai:
+    image: localai/localai:latest-gpu-nvidia-cuda-12@sha256:9556115962a2efe16511cac2832a3f9b3a14c5fae276b65d6bdea10957986c11
+    container_name: localai
+    runtime: nvidia
+    gpus: all
+    ports:
+      - "127.0.0.1:11435:8080"
+    volumes:
+      - /opt/localai/models:/models:ro
+      - /opt/localai/backends:/backends
+      - /opt/localai/data:/data
+      - /opt/localai/configuration:/configuration
+    environment:
+      LOCALAI_AUTOLOAD_BACKEND_GALLERIES: "false"
+      LOCALAI_AUTOLOAD_GALLERIES: "false"
+      LOCALAI_AUTO_UPGRADE_BACKENDS: "false"
+      LOCALAI_FORCE_META_BACKEND_CAPABILITY: "nvidia"
+      LOCALAI_MAX_ACTIVE_BACKENDS: "1"
+      LOCALAI_MAX_CONCURRENT_BACKEND_REQUESTS: "1"
+      LOCALAI_THREADS: "12"
+      LOCALAI_WATCHDOG_IDLE: "true"
+      LOCALAI_WATCHDOG_IDLE_TIMEOUT: "3m"
+    command:
+      - run
+      - --models-path
+      - /models
+      - --backends-path
+      - /backends
+      - --data-path
+      - /data
+      - --localai-config-dir
+      - /configuration
+      - --disable-web-ui
+      - --ollama-api-root-endpoint
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/readyz"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    restart: unless-stopped

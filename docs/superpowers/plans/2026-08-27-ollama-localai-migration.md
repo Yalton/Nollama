@@ -18,7 +18,8 @@
 - Keep LocalAI on host port `11435` until every required compatibility gate passes.
 - Set LocalAI to one active backend, one request slot, 32,768 initial context, and a three-minute idle timeout.
 - Do not enable authentication or change consumer configuration during this migration.
-- Do not remove `llava:latest`, `qwen3-vl:latest`, `qwen3:14b`, or any model other than the approved Qwen2.5 Coder pair.
+- Do not remove `llava:latest`, `qwen3-vl:latest`, `qwen3:14b`, either Qwen3
+  32B tag, or any model other than the approved Qwen2.5 Coder pair.
 - Do not stage or commit unrelated files from the dirty monorepo.
 
 ---
@@ -56,7 +57,7 @@ Run:
 ```bash
 ssh 192.168.50.210 'find /opt/ollama/models/manifests -type f -print > /home/yalt/Documents/Docker/LocalAI/baseline/20260827/manifest-files.txt'
 ssh 192.168.50.210 'sha256sum /opt/ollama/models/blobs/* > /home/yalt/Documents/Docker/LocalAI/baseline/20260827/ollama-blobs.sha256'
-ssh 192.168.50.210 'for model in qwen3.8:27b qwen3.6:27b qwen3-coder:30b gpt-oss:20b mxbai-embed-large:latest qwen3:14b qwen3:32b-ctx10k qwen3-vl:latest llava:latest; do ollama show --modelfile "$model" > "/home/yalt/Documents/Docker/LocalAI/baseline/20260827/modelfile-${model//\//_}.txt"; done'
+ssh 192.168.50.210 'for model in qwen3.8:27b qwen3.6:27b qwen3-coder:30b gpt-oss:20b mxbai-embed-large:latest qwen3:14b qwen3:32b qwen3:32b-ctx10k qwen3-vl:latest llava:latest; do ollama show --modelfile "$model" > "/home/yalt/Documents/Docker/LocalAI/baseline/20260827/modelfile-${model//\//_}.txt"; done'
 ```
 
 Expected: every retained model produces a Modelfile and the checksum list is non-empty. Do not edit any of these artifacts.
@@ -92,6 +93,11 @@ Run `docker compose -f /home/yalt/Documents/Docker/Ollama/docker-compose.yml con
 - Create: `deploy/localai/models/mxbai-embed-large.yaml`
 - Create: `deploy/localai/models/qwen3-14b.yaml`
 - Create: `deploy/localai/models/qwen3-vl.yaml`
+- Create: `deploy/localai/models/qwen3.6-27b.yaml`
+- Create: `deploy/localai/models/gpt-oss-20b.yaml`
+- Create: `deploy/localai/models/qwen3-32b.yaml`
+- Create: `deploy/localai/models/qwen3-32b-ctx10k.yaml`
+- Create: `deploy/localai/models/llava.yaml`
 - Create: `deploy/localai/smoke.sh`
 - Create: `deploy/localai/README.md`
 
@@ -119,19 +125,24 @@ The compose service must include the following contract:
 ```yaml
 services:
   localai:
-    image: localai/localai:latest-gpu-nvidia-cuda-12@sha256:2d77509be9033dea24c3a8200ea9cca53579f75203d759a9e38dcc8a4679ca69
+    image: localai/localai:latest-gpu-nvidia-cuda-12@sha256:9556115962a2efe16511cac2832a3f9b3a14c5fae276b65d6bdea10957986c11
     container_name: localai
     runtime: nvidia
     ports:
-      - "11435:8080"
+      - "127.0.0.1:11435:8080"
     volumes:
-      - /opt/localai/models:/models
+      - /opt/localai/models:/models:ro
+      - /opt/localai/backends:/backends
       - /opt/localai/data:/data
+      - /opt/localai/configuration:/configuration
     environment:
       LOCALAI_MAX_ACTIVE_BACKENDS: "1"
       LOCALAI_WATCHDOG_IDLE: "true"
       LOCALAI_WATCHDOG_IDLE_TIMEOUT: "3m"
       LOCALAI_THREADS: "12"
+      LOCALAI_AUTOLOAD_BACKEND_GALLERIES: "false"
+      LOCALAI_AUTOLOAD_GALLERIES: "false"
+      LOCALAI_AUTO_UPGRADE_BACKENDS: "false"
     restart: unless-stopped
 ```
 
@@ -187,9 +198,13 @@ Use hard links on the same filesystem only after confirming each source checksum
 /opt/ollama/models/blobs/sha256-1194192cf2a187eb02722edcc3f77b11d21f537048ce04b67ccf8ba78863006a -> /opt/localai/models/qwen3-coder-30b.gguf
 /opt/ollama/models/blobs/sha256-819c2adf5ce6df2b6bd2ae4ca90d2a69f060afeb438d0c171db57daa02e39c3d -> /opt/localai/models/mxbai-embed-large.gguf
 /opt/ollama/models/blobs/sha256-a8cc1361f3145dc01f6d77c6c82c9116b9ffe3c97b34716fe20418455876c40e -> /opt/localai/models/qwen3-14b.gguf
+/opt/ollama/models/blobs/sha256-3291abe70f16ee9682de7bfae08db5373ea9d6497e614aaad63340ad421d6312 -> /opt/localai/models/qwen3-32b.gguf
 ```
 
-Stage `qwen3-vl` and the Qwen3.8 projector only after the image/projector configuration is confirmed. Verify every destination with `sha256sum` and `stat`; do not create links for the approved Qwen2.5 Coder deletion targets.
+Stage every retained alias, including `qwen3-vl` and `llava`, only after the
+image/projector configuration is confirmed. Verify every destination with
+`sha256sum` and `stat`; do not create links for the approved Qwen2.5 Coder
+deletion targets.
 
 - [ ] **Step 3: Copy only YAML/configuration files into the LocalAI directory**
 
@@ -244,6 +259,7 @@ Use fixed non-sensitive probes for:
 - images through Qwen3.8 and Qwen3-VL;
 - `keep_alive: 0` unload behavior;
 - `num_ctx` and a 30–32K sentinel prompt;
+- native `stop` handling;
 - `/api/show` using both `name` and `model` request keys;
 - cancellation, unknown model, malformed request, and batch embedding errors.
 
@@ -280,7 +296,7 @@ Record `docker ps`, `docker inspect`, `ss -ltnp`, `nvidia-smi`, `df -h /`, and t
 
 - [ ] **Step 2: Prepare the port swap**
 
-Create a timestamped copy of both compose files. Change Ollama’s host binding to a private rollback port only if Docker networking and the rollback command have been validated. Change LocalAI’s host binding from `11435:8080` to `11434:8080`. Do not alter container-internal ports, model directories, authentication, or Open WebUI data.
+Create a timestamped copy of both compose files. Change Ollama’s host binding to a private rollback port only if Docker networking and the rollback command have been validated. Change LocalAI’s host binding from `127.0.0.1:11435:8080` to `192.168.50.210:11434:8080`. Do not alter container-internal ports, model directories, authentication, or Open WebUI data.
 
 - [ ] **Step 3: Perform the swap and verify immediately**
 
@@ -348,7 +364,7 @@ Record the exact removal time, pre/post disk space, tags removed, recovered byte
 ## Self-review checklist
 
 - The spec’s expand, verify, cutover, rollback, and cleanup requirements are covered by Tasks 1–6.
-- The plan uses the registry digest `sha256:2d77509be9033dea24c3a8200ea9cca53579f75203d759a9e38dcc8a4679ca69` obtained for the amd64 CUDA 12 image before deployment.
+- The plan uses the pull-verified image digest `sha256:9556115962a2efe16511cac2832a3f9b3a14c5fae276b65d6bdea10957986c11` for LocalAI `v4.9.0-gpu-nvidia-cuda-12`.
 - No task deletes a model before a separate reconfirmation and the rollback soak.
 - Model aliases that share blobs are handled as tag groups rather than assumed independent files.
 - LocalAI is not allowed to bind the stable port until the direct Ollama baseline and real consumer checks pass.
