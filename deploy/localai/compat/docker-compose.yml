@@ -1,0 +1,44 @@
+services:
+  localai-compat:
+    image: ${LOCALAI_COMPAT_IMAGE:?run build-patched-image.sh first}
+    container_name: localai-compat
+    runtime: nvidia
+    gpus: all
+    ports:
+      - "127.0.0.1:11435:8080"
+    volumes:
+      - /opt/localai/compat-models:/models:ro
+      - /home/yalt/Documents/Docker/LocalAI/fresh-models:/fresh:ro
+      - /opt/localai/models:/retained-models:ro
+      - /opt/localai/backends:/backends
+      - /opt/localai/compat-data:/data
+      - /opt/localai/compat-configuration:/configuration
+    environment:
+      LOCALAI_AUTOLOAD_BACKEND_GALLERIES: "false"
+      LOCALAI_AUTOLOAD_GALLERIES: "false"
+      LOCALAI_AUTO_UPGRADE_BACKENDS: "false"
+      LOCALAI_FORCE_META_BACKEND_CAPABILITY: "nvidia"
+      LOCALAI_MAX_ACTIVE_BACKENDS: "1"
+      LOCALAI_MAX_CONCURRENT_BACKEND_REQUESTS: "1"
+      LOCALAI_THREADS: "12"
+      LOCALAI_WATCHDOG_IDLE: "true"
+      LOCALAI_WATCHDOG_IDLE_TIMEOUT: "3m"
+    command:
+      - run
+      - --models-path
+      - /models
+      - --backends-path
+      - /backends
+      - --data-path
+      - /data
+      - --localai-config-dir
+      - /configuration
+      - --disable-web-ui
+      - --ollama-api-root-endpoint
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/readyz"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+    restart: "no"
