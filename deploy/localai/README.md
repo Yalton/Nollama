@@ -34,6 +34,7 @@ docker run --rm \
   localai/localai:latest-gpu-nvidia-cuda-12@sha256:9556115962a2efe16511cac2832a3f9b3a14c5fae276b65d6bdea10957986c11 \
   backends install \
   oci://quay.io/go-skynet/local-ai-backends:latest-gpu-nvidia-cuda-12-llama-cpp@sha256:cc8c4c4945715d6d70f172a217691f973c2eabd81140476d992c047a418cfad8 \
+  llama-cpp \
   --backends-path /backends
 ```
 
@@ -168,6 +169,32 @@ model list only for a focused check, for example:
 REQUIRED_MODELS=qwen3.8:27b,mxbai-embed-large:latest \
   ./deploy/localai/smoke.sh http://192.168.50.210:11435
 ```
+
+## Observed staging result (2026-08-27)
+
+The staged container started healthy and advertised all ten retained aliases.
+The baseline smoke suite passed against Ollama, while the LocalAI smoke suite
+passed discovery, chat, generation, and `/api/embed` before stopping at the
+legacy embedding shape: LocalAI v4.9 returns `embeddings: [[...]]` from
+`/api/embeddings`, while the Ollama contract used here returns `embedding: [...]`.
+
+The remaining gates also found these cutover blockers:
+
+- `/api/show` returns 404 for the tagged YAML names because the v4.9 handler
+  strips the tag before looking up the exact configured name.
+- Native Qwen3.8 tool calls, structured JSON, thinking separation, image input,
+  30K-context sentinel retrieval, stop behavior, and `keep_alive: 0` did not
+  meet the Ollama contract. OpenAI tool calls did pass.
+- Qwen3.6 fails the bundled llama.cpp metadata check; GPT-OSS is an unsupported
+  `gptoss` architecture; Qwen3 32B at 32K context exhausts the 4090 KV cache;
+  and Qwen3-VL fails on a missing `qwen3vl.rope.dimension_sections` key.
+
+The LocalAI container is intentionally stopped after these probes so it cannot
+hold GPU memory while Ollama and the batch services remain in use. No port
+cutover or model deletion was performed. The v4.9 Ollama response structures
+are defined in the [LocalAI schema](https://github.com/mudler/LocalAI/blob/v4.9.0/core/schema/ollama.go),
+and the embedding implementation documents the plural response field in
+[embed.go](https://github.com/mudler/LocalAI/blob/v4.9.0/core/http/endpoints/ollama/embed.go).
 
 ## Cutover and rollback
 
