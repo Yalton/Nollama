@@ -1,0 +1,485 @@
+diff --git a/core/http/endpoints/ollama/embed.go b/core/http/endpoints/ollama/embed.go
+index 2d7428b..2358999 100644
+--- a/core/http/endpoints/ollama/embed.go
++++ b/core/http/endpoints/ollama/embed.go
+@@ -1,6 +1,7 @@
+ package ollama
+ 
+ import (
++	"context"
+ 	"fmt"
+ 	"time"
+ 
+@@ -13,7 +14,7 @@ import (
+ 	"github.com/mudler/xlog"
+ )
+ 
+-// EmbedEndpoint handles Ollama-compatible /api/embed and /api/embeddings requests
++// EmbedEndpoint handles Ollama-compatible /api/embed requests.
+ func EmbedEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, appConfig *config.ApplicationConfig) echo.HandlerFunc {
+ 	return func(c echo.Context) error {
+ 		input, ok := c.Get(middleware.CONTEXT_LOCALS_KEY_LOCALAI_REQUEST).(*schema.OllamaEmbedRequest)
+@@ -21,36 +22,21 @@ func EmbedEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, appConfi
+ 			return ollamaError(c, 400, "model is required")
+ 		}
+ 
++		inputStrings := input.GetInputStrings()
++		if len(inputStrings) == 0 {
++			return ollamaError(c, 400, "input is required")
++		}
++
+ 		cfg, ok := c.Get(middleware.CONTEXT_LOCALS_KEY_MODEL_CONFIG).(*config.ModelConfig)
+ 		if !ok || cfg == nil {
+ 			return ollamaError(c, 400, "model configuration not found")
+ 		}
+ 
+ 		startTime := time.Now()
+-		inputStrings := input.GetInputStrings()
+-		if len(inputStrings) == 0 {
+-			return ollamaError(c, 400, "input is required")
+-		}
+-
+-		var allEmbeddings [][]float32
+-		promptEvalCount := 0
+-
+-		for _, s := range inputStrings {
+-			embedFn, err := backend.ModelEmbedding(c.Request().Context(), s, []int{}, ml, *cfg, appConfig)
+-			if err != nil {
+-				xlog.Error("Ollama embed failed", "error", err)
+-				return ollamaError(c, 500, fmt.Sprintf("embedding failed: %v", err))
+-			}
+-
+-			embeddings, err := embedFn()
+-			if err != nil {
+-				xlog.Error("Ollama embed computation failed", "error", err)
+-				return ollamaError(c, 500, fmt.Sprintf("embedding computation failed: %v", err))
+-			}
+-
+-			allEmbeddings = append(allEmbeddings, embeddings)
+-			// Rough token count estimate
+-			promptEvalCount += len(s) / 4
++		allEmbeddings, promptEvalCount, err := embedStrings(c.Request().Context(), inputStrings, ml, *cfg, appConfig)
++		if err != nil {
++			xlog.Error("Ollama embed failed", "error", err)
++			return ollamaError(c, 500, err.Error())
+ 		}
+ 
+ 		totalDuration := time.Since(startTime)
+@@ -65,3 +51,53 @@ func EmbedEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, appConfi
+ 		return c.JSON(200, resp)
+ 	}
+ }
++
++// LegacyEmbeddingsEndpoint handles the strict Ollama-compatible
++// /api/embeddings request and response contract.
++func LegacyEmbeddingsEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, appConfig *config.ApplicationConfig) echo.HandlerFunc {
++	return func(c echo.Context) error {
++		input, ok := c.Get(middleware.CONTEXT_LOCALS_KEY_LOCALAI_REQUEST).(*schema.OllamaLegacyEmbeddingsRequest)
++		if !ok || input.Model == "" {
++			return ollamaError(c, 400, "model is required")
++		}
++		prompt, valid := input.ScalarPrompt()
++		if !valid {
++			return ollamaError(c, 400, "prompt must be a non-empty string and input must not be supplied")
++		}
++
++		cfg, ok := c.Get(middleware.CONTEXT_LOCALS_KEY_MODEL_CONFIG).(*config.ModelConfig)
++		if !ok || cfg == nil {
++			return ollamaError(c, 400, "model configuration not found")
++		}
++
++		vectors, _, err := embedStrings(c.Request().Context(), []string{prompt}, ml, *cfg, appConfig)
++		if err != nil {
++			xlog.Error("Ollama legacy embeddings failed", "error", err)
++			return ollamaError(c, 500, err.Error())
++		}
++
++		return c.JSON(200, schema.OllamaLegacyEmbeddingsResponse{Embedding: vectors[0]})
++	}
++}
++
++func embedStrings(ctx context.Context, inputStrings []string, ml *model.ModelLoader, cfg config.ModelConfig, appConfig *config.ApplicationConfig) ([][]float32, int, error) {
++	var allEmbeddings [][]float32
++	promptEvalCount := 0
++
++	for _, s := range inputStrings {
++		embedFn, err := backend.ModelEmbedding(ctx, s, []int{}, ml, cfg, appConfig)
++		if err != nil {
++			return nil, 0, fmt.Errorf("embedding failed: %w", err)
++		}
++
++		embeddings, err := embedFn()
++		if err != nil {
++			return nil, 0, fmt.Errorf("embedding computation failed: %w", err)
++		}
++
++		allEmbeddings = append(allEmbeddings, embeddings)
++		promptEvalCount += len(s) / 4
++	}
++
++	return allEmbeddings, promptEvalCount, nil
++}
+diff --git a/core/http/endpoints/ollama/models.go b/core/http/endpoints/ollama/models.go
+index 60e58b9..70dd48e 100644
+--- a/core/http/endpoints/ollama/models.go
++++ b/core/http/endpoints/ollama/models.go
+@@ -65,10 +65,7 @@ func ShowModelEndpoint(bcl *config.ModelConfigLoader) echo.HandlerFunc {
+ 			return ollamaError(c, 400, "name is required")
+ 		}
+ 
+-		// Strip tag suffix for config lookup
+-		configName := strings.Split(name, ":")[0]
+-
+-		cfg, exists := bcl.GetModelConfig(configName)
++		cfg, exists := resolveModelConfig(bcl, name)
+ 		if !exists {
+ 			return ollamaError(c, 404, fmt.Sprintf("model '%s' not found", name))
+ 		}
+@@ -135,14 +132,28 @@ func HeartbeatEndpoint() echo.HandlerFunc {
+ // Ollama details block and capability list. Returns zero values when the model
+ // is not configured.
+ func modelMetaFromConfig(bcl *config.ModelConfigLoader, name string) (schema.OllamaModelDetails, []string) {
+-	configName := strings.Split(name, ":")[0]
+-	cfg, exists := bcl.GetModelConfig(configName)
++	cfg, exists := resolveModelConfig(bcl, name)
+ 	if !exists {
+ 		return schema.OllamaModelDetails{}, nil
+ 	}
+ 	return modelDetailsFromModelConfig(&cfg), modelCapabilities(&cfg)
+ }
+ 
++// resolveModelConfig looks up the configured name first. Only an untagged
++// identifier or the conventional :latest spelling can fall back to its base.
++func resolveModelConfig(bcl *config.ModelConfigLoader, name string) (config.ModelConfig, bool) {
++	if cfg, exists := bcl.GetModelConfig(name); exists {
++		return cfg, true
++	}
++
++	base, tag, tagged := strings.Cut(name, ":")
++	if !tagged || tag == "latest" {
++		return bcl.GetModelConfig(base)
++	}
++
++	return config.ModelConfig{}, false
++}
++
+ func modelDetailsFromModelConfig(cfg *config.ModelConfig) schema.OllamaModelDetails {
+ 	family := cfg.Backend
+ 	details := schema.OllamaModelDetails{
+diff --git a/core/http/endpoints/ollama/models_test.go b/core/http/endpoints/ollama/models_test.go
+index b13cf59..ef2c669 100644
+--- a/core/http/endpoints/ollama/models_test.go
++++ b/core/http/endpoints/ollama/models_test.go
+@@ -12,6 +12,7 @@ import (
+ 	"github.com/labstack/echo/v4"
+ 	"github.com/mudler/LocalAI/core/config"
+ 	"github.com/mudler/LocalAI/core/http/endpoints/ollama"
++	"github.com/mudler/LocalAI/core/http/middleware"
+ 	"github.com/mudler/LocalAI/core/schema"
+ 	. "github.com/onsi/ginkgo/v2"
+ 	. "github.com/onsi/gomega"
+@@ -89,9 +90,9 @@ var _ = Describe("Ollama endpoint handlers", func() {
+ 			Expect(bcl.ReadModelConfig(path)).To(Succeed())
+ 		}
+ 
+-		callShow := func(name string) *schema.OllamaShowResponse {
++		callShow := func(field, name string) *schema.OllamaShowResponse {
+ 			req := httptest.NewRequest(http.MethodPost, "/api/show",
+-				strings.NewReader(`{"name":"`+name+`"}`))
++				strings.NewReader(`{"`+field+`":"`+name+`"}`))
+ 			req.Header.Set("Content-Type", "application/json")
+ 			rec := httptest.NewRecorder()
+ 			c := e.NewContext(req, rec)
+@@ -113,7 +114,7 @@ embeddings: true
+ parameters:
+   model: Qwen3-4B-Embedding-Q4_K_M.gguf
+ `)
+-			resp := callShow("embed")
++			resp := callShow("name", "embed")
+ 			Expect(resp.Capabilities).To(ConsistOf("embedding"))
+ 		})
+ 
+@@ -126,7 +127,7 @@ template:
+ parameters:
+   model: Llama-3-8B-Q4_K_M.gguf
+ `)
+-			resp := callShow("chat")
++			resp := callShow("name", "chat")
+ 			Expect(resp.Capabilities).To(ContainElement("completion"))
+ 			Expect(resp.Capabilities).ToNot(ContainElement("embedding"))
+ 		})
+@@ -140,12 +141,56 @@ template:
+ parameters:
+   model: Qwen3-4B-Instruct-Q4_K_M.gguf
+ `)
+-			resp := callShow("qwen")
++			resp := callShow("name", "qwen")
+ 			Expect(resp.Details.ParameterSize).To(Equal("4B"))
+ 			Expect(resp.Details.QuantizationLevel).To(Equal("Q4_K_M"))
+ 			Expect(resp.Details.Format).To(Equal("gguf"))
+ 			Expect(resp.Details.Families).ToNot(BeEmpty())
+ 		})
++
++		It("finds an exactly configured tagged model through name and model", func() {
++			writeConfig("qwen3.6:27b", `
++name: qwen3.6:27b
++backend: llama-cpp
++parameters:
++  model: Qwen3.6-27B-Q4_K_M.gguf
++`)
++			Expect(callShow("name", "qwen3.6:27b").Modelfile).To(Equal("FROM Qwen3.6-27B-Q4_K_M.gguf"))
++			Expect(callShow("model", "qwen3.6:27b").Modelfile).To(Equal("FROM Qwen3.6-27B-Q4_K_M.gguf"))
++		})
++
++		It("falls back from latest but rejects an unknown explicit tag", func() {
++			writeConfig("embed", `
++name: embed
++backend: llama-cpp
++parameters:
++  model: embed.gguf
++`)
++			Expect(callShow("name", "embed:latest").Modelfile).To(Equal("FROM embed.gguf"))
++
++			req := httptest.NewRequest(http.MethodPost, "/api/show", strings.NewReader(`{"name":"embed:other"}`))
++			req.Header.Set("Content-Type", "application/json")
++			rec := httptest.NewRecorder()
++			Expect(ollama.ShowModelEndpoint(bcl)(e.NewContext(req, rec))).To(Succeed())
++			Expect(rec.Code).To(Equal(http.StatusNotFound))
++		})
++	})
++
++	Describe("LegacyEmbeddingsEndpoint", func() {
++		It("rejects malformed legacy prompts before model configuration lookup", func() {
++			req := httptest.NewRequest(http.MethodPost, "/api/embeddings", nil)
++			rec := httptest.NewRecorder()
++			c := e.NewContext(req, rec)
++			c.Set(middleware.CONTEXT_LOCALS_KEY_LOCALAI_REQUEST, &schema.OllamaLegacyEmbeddingsRequest{
++				Model:  "embed",
++				Prompt: []any{"not scalar"},
++			})
++
++			Expect(ollama.LegacyEmbeddingsEndpoint(nil, nil, nil)(c)).To(Succeed())
++			Expect(rec.Code).To(Equal(http.StatusBadRequest))
++			Expect(rec.Body.String()).To(ContainSubstring(`"error"`))
++			Expect(rec.Body.String()).To(ContainSubstring("prompt must be a non-empty string"))
++		})
+ 	})
+ 
+ 	Describe("ListModelsEndpoint", func() {
+diff --git a/core/http/routes/ollama.go b/core/http/routes/ollama.go
+index 6e8d976..de39364 100644
+--- a/core/http/routes/ollama.go
++++ b/core/http/routes/ollama.go
+@@ -59,13 +59,13 @@ func RegisterOllamaRoutes(app *echo.Echo,
+ 	}
+ 	app.POST("/api/generate", generateHandler, generateMiddleware...)
+ 
+-	// Embed endpoints: POST /api/embed and /api/embeddings
+-	embedHandler := ollama.EmbedEndpoint(
++	// Embed endpoint: POST /api/embed
++	modernEmbedHandler := ollama.EmbedEndpoint(
+ 		application.ModelConfigLoader(),
+ 		application.ModelLoader(),
+ 		application.ApplicationConfig(),
+ 	)
+-	embedMiddleware := []echo.MiddlewareFunc{
++	modernEmbedMiddleware := []echo.MiddlewareFunc{
+ 		nodeHeaderMiddleware,
+ 		usageMiddleware,
+ 		traceMiddleware,
+@@ -73,8 +73,23 @@ func RegisterOllamaRoutes(app *echo.Echo,
+ 		re.SetModelAndConfig(func() schema.LocalAIRequest { return new(schema.OllamaEmbedRequest) }),
+ 		pii.RequestMiddleware(application.PIIRedactor(), application.PIIEvents(), piiadapter.OllamaEmbed(), application.FallbackUser(), pii.WithNERResolver(application.PIINERResolver()), pii.WithPolicyResolver(application.PIIPolicyResolver())),
+ 	}
+-	app.POST("/api/embed", embedHandler, embedMiddleware...)
+-	app.POST("/api/embeddings", embedHandler, embedMiddleware...)
++	app.POST("/api/embed", modernEmbedHandler, modernEmbedMiddleware...)
++
++	// Legacy embeddings endpoint: POST /api/embeddings
++	legacyEmbedHandler := ollama.LegacyEmbeddingsEndpoint(
++		application.ModelConfigLoader(),
++		application.ModelLoader(),
++		application.ApplicationConfig(),
++	)
++	legacyEmbedMiddleware := []echo.MiddlewareFunc{
++		nodeHeaderMiddleware,
++		usageMiddleware,
++		traceMiddleware,
++		re.BuildFilteredFirstAvailableDefaultModel(config.BuildUsecaseFilterFn(config.FLAG_EMBEDDINGS)),
++		re.SetModelAndConfig(func() schema.LocalAIRequest { return new(schema.OllamaLegacyEmbeddingsRequest) }),
++		pii.RequestMiddleware(application.PIIRedactor(), application.PIIEvents(), piiadapter.OllamaLegacyEmbeddings(), application.FallbackUser(), pii.WithNERResolver(application.PIINERResolver()), pii.WithPolicyResolver(application.PIIPolicyResolver())),
++	}
++	app.POST("/api/embeddings", legacyEmbedHandler, legacyEmbedMiddleware...)
+ 
+ 	// Model management endpoints (no model-specific middleware needed)
+ 	app.GET("/api/tags", ollama.ListModelsEndpoint(application.ModelConfigLoader(), application.ModelLoader()))
+diff --git a/core/schema/ollama.go b/core/schema/ollama.go
+index 8ea414d..7c2b551 100644
+--- a/core/schema/ollama.go
++++ b/core/schema/ollama.go
+@@ -206,6 +206,33 @@ type OllamaEmbedRequest struct {
+ 	Options *OllamaOptions `json:"options,omitempty"`
+ }
+ 
++// OllamaLegacyEmbeddingsRequest represents the strict legacy /api/embeddings
++// request contract. Unlike /api/embed, it accepts only a scalar prompt.
++type OllamaLegacyEmbeddingsRequest struct {
++	Model   string          `json:"model"`
++	Prompt  any             `json:"prompt"`
++	Input   json.RawMessage `json:"input"`
++	Options *OllamaOptions  `json:"options,omitempty"`
++}
++
++// ModelName implements the LocalAIRequest interface.
++func (r *OllamaLegacyEmbeddingsRequest) ModelName(s *string) string {
++	if s != nil {
++		r.Model = *s
++	}
++	return r.Model
++}
++
++// ScalarPrompt returns the legacy prompt when it is a non-empty string and no
++// input field was supplied.
++func (r *OllamaLegacyEmbeddingsRequest) ScalarPrompt() (string, bool) {
++	if len(r.Input) != 0 {
++		return "", false
++	}
++	prompt, ok := r.Prompt.(string)
++	return prompt, ok && prompt != ""
++}
++
+ // ModelName implements the LocalAIRequest interface
+ func (r *OllamaEmbedRequest) ModelName(s *string) string {
+ 	if s != nil {
+@@ -253,6 +280,11 @@ type OllamaEmbedResponse struct {
+ 	PromptEvalCount int         `json:"prompt_eval_count,omitempty"`
+ }
+ 
++// OllamaLegacyEmbeddingsResponse is the strict legacy /api/embeddings response.
++type OllamaLegacyEmbeddingsResponse struct {
++	Embedding []float32 `json:"embedding"`
++}
++
+ // OllamaShowRequest represents a request to the Ollama Show API
+ type OllamaShowRequest struct {
+ 	Name    string `json:"name"`
+diff --git a/core/schema/ollama_test.go b/core/schema/ollama_test.go
+index eb50e21..0cc139a 100644
+--- a/core/schema/ollama_test.go
++++ b/core/schema/ollama_test.go
+@@ -85,6 +85,37 @@ var _ = Describe("OllamaEmbedRequest", func() {
+ 	})
+ })
+ 
++var _ = Describe("OllamaLegacyEmbeddingsRequest", func() {
++	DescribeTable("accepts only a non-empty scalar prompt with no input field",
++		func(body string, want string, valid bool) {
++			var req OllamaLegacyEmbeddingsRequest
++			Expect(json.Unmarshal([]byte(body), &req)).To(Succeed())
++			got, ok := req.ScalarPrompt()
++			Expect(ok).To(Equal(valid))
++			Expect(got).To(Equal(want))
++		},
++		Entry("scalar prompt", `{"model":"m","prompt":"hello"}`, "hello", true),
++		Entry("prompt array", `{"model":"m","prompt":["hello"]}`, "", false),
++		Entry("empty prompt", `{"model":"m","prompt":""}`, "", false),
++		Entry("missing prompt", `{"model":"m"}`, "", false),
++		Entry("null prompt", `{"model":"m","prompt":null}`, "", false),
++		Entry("number prompt", `{"model":"m","prompt":1}`, "", false),
++		Entry("object prompt", `{"model":"m","prompt":{}}`, "", false),
++		Entry("boolean prompt", `{"model":"m","prompt":true}`, "", false),
++		Entry("input supplied", `{"model":"m","prompt":"hello","input":"no"}`, "", false),
++	)
++
++	It("marshals exactly one embedding key", func() {
++		body, err := json.Marshal(OllamaLegacyEmbeddingsResponse{Embedding: []float32{1, 2}})
++		Expect(err).NotTo(HaveOccurred())
++
++		var decoded map[string]any
++		Expect(json.Unmarshal(body, &decoded)).To(Succeed())
++		Expect(decoded).To(HaveKeyWithValue("embedding", ConsistOf(float64(1), float64(2))))
++		Expect(decoded).To(HaveLen(1))
++	})
++})
++
+ // Several Ollama clients (notably Home Assistant's Python client) encode
+ // integer parameters as JSON floats (`8192.0`). Stdlib json refuses to
+ // unmarshal those into `int` fields, so OllamaOptions has a custom
+diff --git a/core/services/routing/piiadapter/ollama.go b/core/services/routing/piiadapter/ollama.go
+index f837cc9..61d6584 100644
+--- a/core/services/routing/piiadapter/ollama.go
++++ b/core/services/routing/piiadapter/ollama.go
+@@ -86,7 +86,7 @@ const (
+ )
+ 
+ // OllamaEmbed returns a pii.Adapter for *schema.OllamaEmbedRequest (POST
+-// /api/embed, /api/embeddings). Input and its Prompt alias may be a string or
++// /api/embed). Input and its Prompt alias may be a string or
+ // a []any of strings; non-string elements are skipped.
+ func OllamaEmbed() pii.Adapter {
+ 	return pii.Adapter{
+@@ -117,3 +117,33 @@ func OllamaEmbed() pii.Adapter {
+ 		},
+ 	}
+ }
++
++// OllamaLegacyEmbeddings returns a pii.Adapter for
++// *schema.OllamaLegacyEmbeddingsRequest (POST /api/embeddings). Its strict
++// contract permits only a scalar prompt.
++func OllamaLegacyEmbeddings() pii.Adapter {
++	return pii.Adapter{
++		Scan: func(parsed any) []pii.ScannedText {
++			req, ok := parsed.(*schema.OllamaLegacyEmbeddingsRequest)
++			if !ok || req == nil {
++				return nil
++			}
++			prompt, ok := req.Prompt.(string)
++			if !ok || prompt == "" {
++				return nil
++			}
++			return []pii.ScannedText{{Index: 0, Text: prompt}}
++		},
++		Apply: func(parsed any, updates []pii.ScannedText) {
++			req, ok := parsed.(*schema.OllamaLegacyEmbeddingsRequest)
++			if !ok || req == nil {
++				return
++			}
++			for _, u := range updates {
++				if u.Index == 0 {
++					req.Prompt = u.Text
++				}
++			}
++		},
++	}
++}
+diff --git a/core/services/routing/piiadapter/ollama_test.go b/core/services/routing/piiadapter/ollama_test.go
+index 8e43091..6fdedb8 100644
+--- a/core/services/routing/piiadapter/ollama_test.go
++++ b/core/services/routing/piiadapter/ollama_test.go
+@@ -2,6 +2,7 @@ package piiadapter
+ 
+ import (
+ 	"github.com/mudler/LocalAI/core/schema"
++	"github.com/mudler/LocalAI/core/services/routing/pii"
+ 
+ 	. "github.com/onsi/ginkgo/v2"
+ 	. "github.com/onsi/gomega"
+@@ -42,5 +43,18 @@ var _ = Describe("Ollama adapters", func() {
+ 		applyAll(a, arr, func(string) string { return "Z" })
+ 		got, _ := arr.Input.([]any)
+ 		Expect(got).To(Equal([]any{"Z", float64(1)}))
++
++		prompt := &schema.OllamaEmbedRequest{Prompt: "prompt secret"}
++		Expect(a.Scan(prompt)).To(HaveLen(1))
++		applyAll(a, prompt, func(string) string { return "Z" })
++		Expect(prompt.Prompt).To(Equal("Z"))
++	})
++
++	It("OllamaLegacyEmbeddings scans and rewrites its scalar Prompt", func() {
++		req := &schema.OllamaLegacyEmbeddingsRequest{Prompt: "secret email"}
++		a := OllamaLegacyEmbeddings()
++		Expect(a.Scan(req)).To(ConsistOf(WithTransform(func(s pii.ScannedText) string { return s.Text }, Equal("secret email"))))
++		applyAll(a, req, func(string) string { return "Z" })
++		Expect(req.Prompt).To(Equal("Z"))
+ 	})
+ })
