@@ -11,8 +11,28 @@ COPY core/http/react-ui/ ./
 RUN npm run build
 
 FROM ${GO_IMAGE} AS builder
-RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl git make unzip \
+RUN printf '%s\n' \
+      'Types: deb' \
+      'URIs: https://snapshot.debian.org/archive/debian/20260223T000000Z' \
+      'Suites: bookworm bookworm-updates' \
+      'Components: main' \
+      'Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg' \
+    > /etc/apt/sources.list.d/debian.sources \
+ && printf '\n' >> /etc/apt/sources.list.d/debian.sources \
+ && printf '%s\n' \
+      'Types: deb' \
+      'URIs: https://snapshot.debian.org/archive/debian-security/20260223T000000Z' \
+      'Suites: bookworm-security' \
+      'Components: main' \
+      'Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg' \
+    >> /etc/apt/sources.list.d/debian.sources \
+ && apt-get -o Acquire::Check-Valid-Until=false update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates=20230311+deb12u1 \
+      curl=7.88.1-10+deb12u14 \
+      git=1:2.39.5-0+deb12u3 \
+      make=4.3-4.1 \
+      unzip=6.0-28 \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 COPY . .

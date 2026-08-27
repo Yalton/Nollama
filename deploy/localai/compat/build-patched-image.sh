@@ -5,6 +5,8 @@ readonly SOURCE_REF="v4.9.0"
 readonly SOURCE_COMMIT="f7ad3f70eb5d8a0ddf80e08557f0d7df28cf032e"
 readonly IMAGE_TAG="localai-compat:v4.9.0-ollama-compat"
 readonly MIN_AVAILABLE_KIB=41943040
+readonly DISK_HEADROOM_KIB=10485760
+readonly MIN_STAGE_AVAILABLE_KIB=$((MIN_AVAILABLE_KIB + DISK_HEADROOM_KIB))
 readonly DEFAULT_ENV_FILE="/tmp/localai-compat-image.env"
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -28,23 +30,35 @@ if [[ ! -f "$patch_file" ]]; then
   exit 1
 fi
 
-available_kib="$(df -Pk / | awk 'NR == 2 { print $4 }')"
-if [[ ! "$available_kib" =~ ^[0-9]+$ ]]; then
-  printf 'Unable to determine available disk space for /.\n' >&2
-  exit 1
-fi
-if (( available_kib < MIN_AVAILABLE_KIB )); then
-  printf 'Refusing build: / has %s KiB available; need at least %s KiB.\n' \
-    "$available_kib" "$MIN_AVAILABLE_KIB" >&2
-  exit 1
-fi
+check_disk_space() {
+  local stage="$1"
+  local available_kib
+
+  available_kib="$(df -Pk / | awk 'NR == 2 { print $4 }')"
+  if [[ ! "$available_kib" =~ ^[0-9]+$ ]]; then
+    printf 'Unable to determine available disk space for / before %s.\n' "$stage" >&2
+    exit 1
+  fi
+  if (( available_kib < MIN_STAGE_AVAILABLE_KIB )); then
+    printf 'Refusing %s: / has %s KiB available; need at least %s KiB (%s KiB floor + %s KiB headroom).\n' \
+      "$stage" "$available_kib" "$MIN_STAGE_AVAILABLE_KIB" \
+      "$MIN_AVAILABLE_KIB" "$DISK_HEADROOM_KIB" >&2
+    exit 1
+  fi
+  printf 'Disk check passed before %s: %s KiB available (floor %s KiB, headroom %s KiB).\n' \
+    "$stage" "$available_kib" "$MIN_AVAILABLE_KIB" "$DISK_HEADROOM_KIB" >&2
+}
+
+check_disk_space "initial preflight"
 
 resolve_repo_digest() {
   local image="$1"
   local repository="${image%%:*}"
   local repo_digest
 
+  check_disk_space "pulling $image"
   docker pull "$image" >&2
+  check_disk_space "after pulling $image"
   repo_digest="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image" \
     | awk -v repository="$repository" '$0 ~ "^" repository "@sha256:" { print; exit }')"
   if [[ -z "$repo_digest" ]]; then
@@ -57,6 +71,7 @@ resolve_repo_digest() {
 ui_image="$(resolve_repo_digest node:26-slim)"
 go_image="$(resolve_repo_digest golang:1.26.0-bookworm)"
 
+check_disk_space "cloning LocalAI"
 source_dir="$(mktemp -d "${TMPDIR:-/tmp}/localai-v4.9.0.XXXXXX")"
 cleanup() {
   rm -rf "$source_dir"
@@ -64,6 +79,7 @@ cleanup() {
 trap cleanup EXIT
 
 git clone --branch "$SOURCE_REF" --depth 1 https://github.com/mudler/LocalAI.git "$source_dir"
+check_disk_space "after cloning LocalAI"
 actual_commit="$(git -C "$source_dir" rev-parse HEAD)"
 if [[ "$actual_commit" != "$SOURCE_COMMIT" ]]; then
   printf 'Unexpected LocalAI source commit: got %s, expected %s.\n' \
@@ -75,6 +91,7 @@ git -C "$source_dir" apply --check "$patch_file"
 git -C "$source_dir" apply "$patch_file"
 git -C "$source_dir" diff --check
 
+check_disk_space "building compatibility image"
 docker buildx build --load --progress=plain --provenance=false \
   --build-arg "UI_IMAGE=$ui_image" \
   --build-arg "GO_IMAGE=$go_image" \
@@ -82,6 +99,7 @@ docker buildx build --load --progress=plain --provenance=false \
   --tag "$IMAGE_TAG" \
   --file "${script_dir}/Dockerfile" \
   "$source_dir"
+check_disk_space "after building compatibility image"
 
 image_id="$(docker image inspect --format '{{.Id}}' "$IMAGE_TAG")"
 if [[ ! "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]; then
