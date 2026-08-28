@@ -3,7 +3,7 @@ backend: llama-cpp
 embeddings: true
 
 parameters:
-  model: /retained-models/mxbai-embed-large.gguf
+  model: mxbai-embed-large.gguf
 
 context_size: 512
 threads: 12

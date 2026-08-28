@@ -9,8 +9,6 @@ services:
       - "127.0.0.1:11435:8080"
     volumes:
       - /opt/localai/compat-models:/models:ro
-      - /home/yalt/Documents/Docker/LocalAI/fresh-models:/fresh:ro
-      - /opt/localai/models:/retained-models:ro
       - /opt/localai/backends:/backends:ro
       - /opt/localai/compat-data:/data
       - /opt/localai/compat-configuration:/configuration

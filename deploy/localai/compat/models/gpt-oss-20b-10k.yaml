@@ -2,7 +2,7 @@ name: "gpt-oss:20b-10k"
 backend: llama-cpp
 
 parameters:
-  model: /fresh/gpt-oss-20b-MXFP4.gguf
+  model: gpt-oss-20b-MXFP4.gguf
 
 context_size: 10240
 threads: 12
