@@ -4,6 +4,8 @@ set -euo pipefail
 readonly SOURCE_REF="v4.9.0"
 readonly SOURCE_COMMIT="f7ad3f70eb5d8a0ddf80e08557f0d7df28cf032e"
 readonly IMAGE_TAG="localai-compat:v4.9.0-ollama-compat"
+readonly NODE_BUILDER_IMAGE="node@sha256:c0753125a3789977aefe869cbebccf70e3cfd7ea84ca48547458f02e4f1d7146"
+readonly GO_BUILDER_IMAGE="golang@sha256:2a0ba12e116687098780d3ce700f9ce3cb340783779646aafbabed748fa6677c"
 readonly MIN_AVAILABLE_KIB=41943040
 readonly DISK_HEADROOM_KIB=10485760
 readonly MIN_STAGE_AVAILABLE_KIB=$((MIN_AVAILABLE_KIB + DISK_HEADROOM_KIB))
@@ -51,25 +53,24 @@ check_disk_space() {
 
 check_disk_space "initial preflight"
 
-resolve_repo_digest() {
+resolve_pinned_image() {
   local image="$1"
-  local repository="${image%%:*}"
   local repo_digest
 
   check_disk_space "pulling $image"
   docker pull "$image" >&2
   check_disk_space "after pulling $image"
   repo_digest="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image" \
-    | awk -v repository="$repository" '$0 ~ "^" repository "@sha256:" { print; exit }')"
-  if [[ -z "$repo_digest" ]]; then
-    printf 'Unable to resolve local RepoDigest for %s.\n' "$image" >&2
+    | awk -v expected="$image" '$0 == expected { print; exit }')"
+  if [[ "$repo_digest" != "$image" ]]; then
+    printf 'Pinned builder image is not available locally as %s.\n' "$image" >&2
     exit 1
   fi
   printf '%s\n' "$repo_digest"
 }
 
-ui_image="$(resolve_repo_digest node:26-slim)"
-go_image="$(resolve_repo_digest golang:1.26.0-bookworm)"
+ui_image="$(resolve_pinned_image "$NODE_BUILDER_IMAGE")"
+go_image="$(resolve_pinned_image "$GO_BUILDER_IMAGE")"
 
 check_disk_space "cloning LocalAI"
 source_dir="$(mktemp -d "${TMPDIR:-/tmp}/localai-v4.9.0.XXXXXX")"

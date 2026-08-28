@@ -158,6 +158,9 @@ Expected: patch application is clean, all focused tests pass, and the unmodified
 
 - Create: deploy/localai/compat/Dockerfile
 - Create: deploy/localai/compat/build-patched-image.sh
+- Create: deploy/localai/compat/start-compat.sh
+- Create: deploy/localai/compat/test-build-patched-image.sh
+- Create: deploy/localai/compat/test-start-compat.sh
 - Create: deploy/localai/compat/docker-compose.yml
 
 **Interfaces:**
@@ -207,7 +210,7 @@ The final stage must retain the pinned runtime image’s /entrypoint.sh, /health
 deploy/localai/compat/build-patched-image.sh must:
 
 1. clone v4.9.0, verify the exact source commit, apply the patch with --check, and run git diff --check;
-2. pull node:26-slim and golang:1.26.0-bookworm, resolve each to its local architecture-specific RepoDigests, and pass those immutable references to BuildKit;
+2. use the recorded architecture-specific RepoDigests for the Node and Go builder images, verify each exact digest locally, and pass those immutable references to BuildKit; any digest update must be explicit;
 3. preflight df -Pk / and refuse to proceed if available KiB is below 41943040;
 4. build with docker buildx build --load, --progress=plain, --provenance=false, and tag localai-compat:v4.9.0-ollama-compat;
 5. inspect the resulting image ID and verify /local-ai --version reports v4.9.0-compat and the pinned source commit; and
@@ -280,7 +283,7 @@ Run docker compose --env-file <image-env> -f deploy/localai/compat/docker-compos
 Run:
 
 ~~~bash
-bash -n deploy/localai/compat/build-patched-image.sh
+bash -n deploy/localai/compat/build-patched-image.sh deploy/localai/compat/start-compat.sh
 docker compose --env-file /tmp/localai-compat-image.env \
   -f deploy/localai/compat/docker-compose.yml config >/tmp/localai-compat-compose.config
 rg -n '11435|MAX_ACTIVE_BACKENDS|MAX_CONCURRENT_BACKEND_REQUESTS|ollama-api-root-endpoint' \
@@ -519,7 +522,7 @@ Require Ollama HTTP 200 and at least 40 GiB free. If another GPU workload is act
 
 - [ ] **Step 2: Build the patched image on the inference host**
 
-Copy only the compatibility Dockerfile, build script, patch, Compose file, model YAMLs, fixture script, and feature harness to a temporary remote build directory. Run the build script with:
+Copy only the compatibility Dockerfile, build script, start wrapper, their focused tests, patch, Compose file, model YAMLs, fixture script, and feature harness to a temporary remote build directory. Run the build script with:
 
 ~~~bash
 IMAGE_ENV_FILE=/home/yalt/Documents/Docker/LocalAI/compat-image.env \
@@ -540,22 +543,13 @@ Copy model YAMLs into `/opt/localai/compat-models/`, verify the model-root hardl
 
 - [ ] **Step 4: Start and inspect only localai-compat**
 
-Before starting, fail closed if the retained local tag does not resolve to the recorded image ID:
-
-~~~bash
-image_tag="$(sed -n 's/^LOCALAI_COMPAT_IMAGE=//p' /home/yalt/Documents/Docker/LocalAI/compat-image.env)"
-expected_id="$(sed -n 's/^LOCALAI_COMPAT_IMAGE_ID=//p' /home/yalt/Documents/Docker/LocalAI/compat-image.env)"
-[[ "$expected_id" =~ ^sha256:[0-9a-f]{64}$ ]]
-actual_id="$(docker image inspect --format '{{.Id}}' "$image_tag")"
-test "$actual_id" = "$expected_id"
-~~~
+Use `deploy/localai/compat/start-compat.sh` to fail closed if the retained local tag does not resolve to the recorded image ID. The wrapper also verifies the created container image ID and tears down the compatibility service if that post-start check fails:
 
 Run:
 
 ~~~bash
-docker compose --env-file /home/yalt/Documents/Docker/LocalAI/compat-image.env \
-  -f /home/yalt/Documents/Docker/LocalAI/compat/docker-compose.yml up -d
-test "$(docker inspect localai-compat --format '{{.Image}}')" = "$expected_id"
+./deploy/localai/compat/start-compat.sh \
+  --env-file /home/yalt/Documents/Docker/LocalAI/compat-image.env
 docker ps --filter name=localai-compat --no-trunc
 docker inspect localai-compat --format '{{json .State.Health}}'
 curl -fsS http://127.0.0.1:11435/api/version
