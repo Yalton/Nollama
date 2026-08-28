@@ -1734,10 +1734,10 @@ index b098b97..aac0777 100644
  }
 diff --git a/core/http/endpoints/ollama/generate_translate.go b/core/http/endpoints/ollama/generate_translate.go
 new file mode 100644
-index 0000000..7af2cb7
+index 0000000..bd4fc9c
 --- /dev/null
 +++ b/core/http/endpoints/ollama/generate_translate.go
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,90 @@
 +package ollama
 +
 +import (
@@ -1754,6 +1754,10 @@ index 0000000..7af2cb7
 +func translateOllamaGenerateRequest(input *schema.OllamaGenerateRequest) (*schema.OpenAIRequest, error) {
 +	if input == nil {
 +		return nil, fmt.Errorf("ollama generate request is nil")
++	}
++
++	if err := rejectUnsupportedGenerateFields(input); err != nil {
++		return nil, err
 +	}
 +
 +	var messages []schema.Message
@@ -1798,12 +1802,38 @@ index 0000000..7af2cb7
 +
 +	return request, nil
 +}
++
++// rejectUnsupportedGenerateFields refuses the /api/generate fields this server
++// cannot honor, naming each one.
++//
++// The alternative — accepting them and generating anyway — is what made
++// `format` useless on this route for so long: the field looked supported and
++// changed nothing. Each of these would be worse than useless if ignored,
++// because the response would look correct while answering a different
++// question than the client asked.
++func rejectUnsupportedGenerateFields(input *schema.OllamaGenerateRequest) error {
++	switch {
++	case len(input.Context) > 0:
++		return fmt.Errorf(
++			"context is not supported: this server does not return a context array, " +
++				"so there is no continuation to resume; use /api/chat with the prior messages")
++	case input.Suffix != "":
++		return fmt.Errorf(
++			"suffix is not supported: fill-in-middle needs model-specific tokens " +
++				"this server does not emit")
++	case input.Template != "":
++		return fmt.Errorf(
++			"template is not supported: prompts are rendered with the model's " +
++				"configured template")
++	}
++	return nil
++}
 diff --git a/core/http/endpoints/ollama/generate_translate_test.go b/core/http/endpoints/ollama/generate_translate_test.go
 new file mode 100644
-index 0000000..3033be5
+index 0000000..cdedb1d
 --- /dev/null
 +++ b/core/http/endpoints/ollama/generate_translate_test.go
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,154 @@
 +package ollama
 +
 +import (
@@ -1923,6 +1953,39 @@ index 0000000..3033be5
 +		Expect(request.RepeatPenalty).To(Equal(1.15))
 +		Expect(request.RepeatLastN).To(Equal(64))
 +		Expect(request.Stop).To(Equal([]string{"</done>"}))
++	})
++})
++
++// These three /api/generate fields cannot be honored here. Refusing them
++// names what the client must change; accepting them would return a response
++// that looks correct while answering a different question.
++var _ = Describe("Ollama generate unsupported fields", func() {
++	It("refuses a context array, since none is ever returned to resume from", func() {
++		_, err := translateOllamaGenerateRequest(&schema.OllamaGenerateRequest{
++			Model: "qwen3.6:27b", Prompt: "continue", Context: []int{1, 2, 3},
++		})
++		Expect(err).To(MatchError(ContainSubstring("context is not supported")))
++	})
++
++	It("refuses a fill-in-middle suffix rather than answering as ordinary chat", func() {
++		_, err := translateOllamaGenerateRequest(&schema.OllamaGenerateRequest{
++			Model: "qwen3.6:27b", Prompt: "def f(", Suffix: "    return x",
++		})
++		Expect(err).To(MatchError(ContainSubstring("suffix is not supported")))
++	})
++
++	It("refuses a template override rather than silently using the model's", func() {
++		_, err := translateOllamaGenerateRequest(&schema.OllamaGenerateRequest{
++			Model: "qwen3.6:27b", Prompt: "hi", Template: "{{ .Prompt }}",
++		})
++		Expect(err).To(MatchError(ContainSubstring("template is not supported")))
++	})
++
++	It("still accepts a request that uses none of them", func() {
++		_, err := translateOllamaGenerateRequest(&schema.OllamaGenerateRequest{
++			Model: "qwen3.6:27b", Prompt: "hi",
++		})
++		Expect(err).NotTo(HaveOccurred())
 +	})
 +})
 diff --git a/core/http/endpoints/ollama/generate_wire_test.go b/core/http/endpoints/ollama/generate_wire_test.go
@@ -4677,7 +4740,7 @@ index 6e8d976..370e4b8 100644
  
  // RegisterOllamaRootEndpoint registers the Ollama "/" health check.
 diff --git a/core/schema/ollama.go b/core/schema/ollama.go
-index 8ea414d..e10c216 100644
+index 8ea414d..c5f77d8 100644
 --- a/core/schema/ollama.go
 +++ b/core/schema/ollama.go
 @@ -93,12 +93,42 @@ func jsonNumberToIntPtr(n *json.Number) (*int, error) {
@@ -4754,10 +4817,11 @@ index 8ea414d..e10c216 100644
  }
  
  // OllamaGenerateRequest represents a request to the Ollama Generate API
-@@ -155,6 +201,19 @@ type OllamaGenerateRequest struct {
+@@ -155,9 +201,36 @@ type OllamaGenerateRequest struct {
  	Raw     bool           `json:"raw,omitempty"`
  	Format  any            `json:"format,omitempty"`
  	Options *OllamaOptions `json:"options,omitempty"`
+-	// Context from a previous generate call for continuation
 +
 +	// Images carries raw base64 image payloads for a multimodal prompt, the
 +	// /api/generate counterpart of OllamaMessage.Images.
@@ -4771,10 +4835,27 @@ index 8ea414d..e10c216 100644
 +	// string ("5m"), a number of seconds, or 0 to unload immediately. It is
 +	// `any` because clients send all three shapes.
 +	KeepAlive any `json:"keep_alive,omitempty"`
- 	// Context from a previous generate call for continuation
++	// Context from a previous generate call for continuation. This server
++	// never returns one, so a client can only send a value it invented; the
++	// handler refuses it rather than continuing from nothing.
  	Context []int `json:"context,omitempty"`
  
-@@ -193,6 +252,13 @@ type OllamaGenerateResponse struct {
++	// Suffix is the text following the insertion point for a fill-in-middle
++	// request. Honoring it needs model-specific FIM tokens this server does
++	// not emit, and answering a FIM request as ordinary chat returns the
++	// wrong thing, so it is refused rather than ignored.
++	Suffix string `json:"suffix,omitempty"`
++
++	// Template overrides the model's prompt template for one request. The
++	// server renders with the model's configured template; silently ignoring
++	// an override would return output formatted differently than the client
++	// asked for, so it is refused rather than ignored.
++	Template string `json:"template,omitempty"`
++
+ 	// Internal fields
+ 	Ctx    context.Context    `json:"-"`
+ 	Cancel context.CancelFunc `json:"-"`
+@@ -193,6 +266,13 @@ type OllamaGenerateResponse struct {
  	PromptEvalDuration int64     `json:"prompt_eval_duration,omitempty"`
  	EvalCount          int       `json:"eval_count,omitempty"`
  	EvalDuration       int64     `json:"eval_duration,omitempty"`
@@ -4788,7 +4869,7 @@ index 8ea414d..e10c216 100644
  }
  
  // OllamaEmbedRequest represents a request to the Ollama Embed API.
-@@ -206,6 +272,33 @@ type OllamaEmbedRequest struct {
+@@ -206,6 +286,33 @@ type OllamaEmbedRequest struct {
  	Options *OllamaOptions `json:"options,omitempty"`
  }
  
@@ -4822,7 +4903,7 @@ index 8ea414d..e10c216 100644
  // ModelName implements the LocalAIRequest interface
  func (r *OllamaEmbedRequest) ModelName(s *string) string {
  	if s != nil {
-@@ -253,6 +346,11 @@ type OllamaEmbedResponse struct {
+@@ -253,6 +360,11 @@ type OllamaEmbedResponse struct {
  	PromptEvalCount int         `json:"prompt_eval_count,omitempty"`
  }
  
@@ -4834,7 +4915,7 @@ index 8ea414d..e10c216 100644
  // OllamaShowRequest represents a request to the Ollama Show API
  type OllamaShowRequest struct {
  	Name    string `json:"name"`
-@@ -293,6 +391,15 @@ type OllamaModelDetails struct {
+@@ -293,6 +405,15 @@ type OllamaModelDetails struct {
  	QuantizationLevel string   `json:"quantization_level,omitempty"`
  }
  
@@ -4850,7 +4931,7 @@ index 8ea414d..e10c216 100644
  // OllamaModelEntry represents a model in the list response
  type OllamaModelEntry struct {
  	Name         string             `json:"name"`
-@@ -331,13 +438,31 @@ type OllamaVersionResponse struct {
+@@ -331,13 +452,31 @@ type OllamaVersionResponse struct {
  	Version string `json:"version"`
  }
  
