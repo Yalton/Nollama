@@ -1,8 +1,26 @@
 diff --git a/core/http/endpoints/ollama/chat.go b/core/http/endpoints/ollama/chat.go
-index bddbabf..a45fc2b 100644
+index bddbabf..30a7e03 100644
 --- a/core/http/endpoints/ollama/chat.go
 +++ b/core/http/endpoints/ollama/chat.go
-@@ -31,31 +31,12 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
+@@ -11,11 +11,16 @@ import (
+ 	"github.com/mudler/LocalAI/core/http/middleware"
+ 	"github.com/mudler/LocalAI/core/schema"
+ 	"github.com/mudler/LocalAI/core/templates"
++	"github.com/mudler/LocalAI/pkg/functions"
+ 	"github.com/mudler/LocalAI/pkg/model"
+ 	"github.com/mudler/xlog"
+ )
+ 
+-// ChatEndpoint handles Ollama-compatible /api/chat requests
++// ChatEndpoint handles Ollama-compatible /api/chat requests. It translates the
++// native request into the canonical form, runs the same in-process chat engine
++// the OpenAI endpoint uses, and serializes the canonical result back onto the
++// Ollama wire. It never calls the OpenAI HTTP endpoint and never re-implements
++// grammar, tool parsing, or reasoning extraction.
+ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator *templates.Evaluator, appConfig *config.ApplicationConfig) echo.HandlerFunc {
+ 	return func(c echo.Context) error {
+ 		input, ok := c.Get(middleware.CONTEXT_LOCALS_KEY_LOCALAI_REQUEST).(*schema.OllamaChatRequest)
+@@ -31,123 +36,256 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
  		// Apply Ollama options to config
  		applyOllamaOptions(input.Options, cfg)
  
@@ -18,8 +36,11 @@ index bddbabf..a45fc2b 100644
 -			Stream:   input.IsStream(),
 -			Context:  input.Context,
 -			Cancel:   input.Cancel,
--		}
--
++		openAIReq, err := translateOllamaChatRequest(input)
++		if err != nil {
++			return ollamaError(c, 400, err.Error())
+ 		}
+ 
 -		if input.Options != nil {
 -			openAIReq.Temperature = input.Options.Temperature
 -			openAIReq.TopP = input.Options.TopP
@@ -31,21 +52,314 @@ index bddbabf..a45fc2b 100644
 -			if len(input.Options.Stop) > 0 {
 -				openAIReq.Stop = input.Options.Stop
 -			}
-+		// Translate the native request into the canonical request the
-+		// shared chat path consumes, preserving tools, format, thinking,
-+		// tool results, and raw base64 images.
-+		openAIReq, err := translateOllamaChatRequest(input)
-+		if err != nil {
-+			return ollamaError(c, 400, err.Error())
++		engine := &openaiEndpoint.ChatEngine{
++			ModelConfigLoader: cl,
++			ModelLoader:       ml,
++			Evaluator:         evaluator,
++			ApplicationConfig: appConfig,
  		}
  
- 		predInput := evaluator.TemplateMessages(*openAIReq, openAIReq.Messages, cfg, nil, false)
+-		predInput := evaluator.TemplateMessages(*openAIReq, openAIReq.Messages, cfg, nil, false)
++		predInput, funcs, useFunctions, err := engine.Prepare(openAIReq, cfg)
++		if err != nil {
++			return ollamaChatError(c, err)
++		}
+ 		xlog.Debug("Ollama Chat - Prompt (after templating)", "prompt_len", len(predInput))
+ 
+ 		if input.IsStream() {
+-			return handleOllamaChatStream(c, input, cfg, ml, cl, appConfig, predInput, openAIReq)
++			return handleOllamaChatStream(c, input, cfg, engine, predInput, openAIReq, funcs, useFunctions)
+ 		}
+ 
+-		return handleOllamaChatNonStream(c, input, cfg, ml, cl, appConfig, predInput, openAIReq)
++		return handleOllamaChatNonStream(c, input, cfg, engine, predInput, openAIReq, funcs, useFunctions)
+ 	}
+ }
+ 
+-func handleOllamaChatNonStream(c echo.Context, input *schema.OllamaChatRequest, cfg *config.ModelConfig, ml *model.ModelLoader, cl *config.ModelConfigLoader, appConfig *config.ApplicationConfig, predInput string, openAIReq *schema.OpenAIRequest) error {
+-	startTime := time.Now()
+-	var result string
+-
+-	cb := func(s string, choices *[]schema.Choice) {
+-		result = s
++// ollamaChatError maps an engine error onto the native error contract. An
++// unsupported modality is the client's mistake and must not be reported as a
++// server failure, which is how it surfaced before the shared preflight existed.
++func ollamaChatError(c echo.Context, err error) error {
++	if openaiEndpoint.IsUnsupportedModalityError(err) {
++		return ollamaError(c, 400, err.Error())
+ 	}
++	xlog.Error("Ollama chat inference failed", "error", err)
++	return ollamaError(c, 500, fmt.Sprintf("model inference failed: %v", err))
++}
+ 
+-	_, tokenUsage, _, err := openaiEndpoint.ComputeChoices(openAIReq, predInput, cfg, cl, appConfig, ml, cb, nil)
++func handleOllamaChatNonStream(
++	c echo.Context,
++	input *schema.OllamaChatRequest,
++	cfg *config.ModelConfig,
++	engine *openaiEndpoint.ChatEngine,
++	predInput string,
++	openAIReq *schema.OpenAIRequest,
++	funcs functions.Functions,
++	useFunctions bool,
++) error {
++	startTime := time.Now()
++
++	execution, err := engine.Execute(openAIReq, cfg, predInput, funcs, useFunctions, nil)
+ 	if err != nil {
+-		xlog.Error("Ollama chat inference failed", "error", err)
+-		return ollamaError(c, 500, fmt.Sprintf("model inference failed: %v", err))
++		return ollamaChatError(c, err)
+ 	}
+ 
+-	totalDuration := time.Since(startTime)
++	choice, ok := selectOllamaChoice(execution.Choices)
++	if !ok {
++		xlog.Error("Ollama chat produced no usable choice", "model", input.Model)
++		return ollamaError(c, 500, "model produced no response")
++	}
+ 
+-	resp := schema.OllamaChatResponse{
+-		Model:     input.Model,
+-		CreatedAt: time.Now().UTC(),
+-		Message: schema.OllamaMessage{
+-			Role:    "assistant",
+-			Content: result,
+-		},
+-		Done:            true,
+-		DoneReason:      "stop",
+-		TotalDuration:   totalDuration.Nanoseconds(),
+-		PromptEvalCount: tokenUsage.Prompt,
+-		EvalCount:       tokenUsage.Completion,
++	response, err := buildOllamaChatResponse(input.Model, choice, execution.Usage, time.Since(startTime))
++	if err != nil {
++		xlog.Error("Ollama chat response serialization failed", "error", err)
++		return ollamaError(c, 500, fmt.Sprintf("response serialization failed: %v", err))
+ 	}
+ 
+-	return c.JSON(200, resp)
++	return c.JSON(200, response)
+ }
+ 
+-func handleOllamaChatStream(c echo.Context, input *schema.OllamaChatRequest, cfg *config.ModelConfig, ml *model.ModelLoader, cl *config.ModelConfigLoader, appConfig *config.ApplicationConfig, predInput string, openAIReq *schema.OpenAIRequest) error {
++func handleOllamaChatStream(
++	c echo.Context,
++	input *schema.OllamaChatRequest,
++	cfg *config.ModelConfig,
++	engine *openaiEndpoint.ChatEngine,
++	predInput string,
++	openAIReq *schema.OpenAIRequest,
++	funcs functions.Functions,
++	useFunctions bool,
++) error {
+ 	c.Response().Header().Set("Content-Type", "application/x-ndjson")
+ 	c.Response().Header().Set("Cache-Control", "no-cache")
+ 	c.Response().Header().Set("Connection", "keep-alive")
+ 
+ 	startTime := time.Now()
+ 
+-	tokenCallback := func(token string, usage backend.TokenUsage) bool {
+-		chunk := schema.OllamaChatResponse{
+-			Model:     input.Model,
+-			CreatedAt: time.Now().UTC(),
+-			Message: schema.OllamaMessage{
+-				Role:    "assistant",
+-				Content: token,
+-			},
+-			Done: false,
++	// Tool-calling turns are not streamed token by token. The raw token
++	// stream carries the model's own tool-call markup, and emitting it as
++	// message content is exactly the failure this path exists to fix: a
++	// client cannot tell a tool call from prose. Those turns stream the
++	// structured result once the engine has parsed it.
++	var onToken func(string, backend.TokenUsage) bool
++	if !useFunctions {
++		onToken = func(token string, _ backend.TokenUsage) bool {
++			return writeOllamaChatToken(c, input.Model, token)
+ 		}
+-		return writeNDJSON(c, chunk)
+ 	}
+ 
+-	_, tokenUsage, _, err := openaiEndpoint.ComputeChoices(openAIReq, predInput, cfg, cl, appConfig, ml, func(s string, choices *[]schema.Choice) {}, tokenCallback)
++	execution, err := engine.Execute(openAIReq, cfg, predInput, funcs, useFunctions, onToken)
+ 	if err != nil {
++		// The response has already committed to 200, so the failure is
++		// reported in the terminal chunk rather than as a status code.
+ 		xlog.Error("Ollama chat stream inference failed", "error", err)
+-		errChunk := schema.OllamaChatResponse{
+-			Model:     input.Model,
+-			CreatedAt: time.Now().UTC(),
+-			Done:      true,
+-			DoneReason: "error",
++		writeOllamaChatStreamError(c, input.Model, fmt.Sprintf("model inference failed: %v", err))
++		return nil
++	}
++
++	// A cancelled request has no result worth reporting, and writing a done
++	// chunk would tell the client the turn completed normally.
++	if openAIReq.Context != nil && openAIReq.Context.Err() != nil {
++		xlog.Debug("Ollama chat stream cancelled", "model", input.Model)
++		if openAIReq.Cancel != nil {
++			openAIReq.Cancel()
+ 		}
+-		writeNDJSON(c, errChunk)
+ 		return nil
+ 	}
+ 
+-	// Send final done message
+-	totalDuration := time.Since(startTime)
+-	finalChunk := schema.OllamaChatResponse{
+-		Model:           input.Model,
++	choice, ok := selectOllamaChoice(execution.Choices)
++	if !ok {
++		writeOllamaChatStreamError(c, input.Model, "model produced no response")
++		return nil
++	}
++
++	message, err := choiceToOllamaMessage(choice)
++	if err != nil {
++		xlog.Error("Ollama chat stream serialization failed", "error", err)
++		writeOllamaChatStreamError(c, input.Model, fmt.Sprintf("response serialization failed: %v", err))
++		return nil
++	}
++
++	// Content and reasoning already reached the client when tokens were
++	// streamed live; re-sending them would duplicate the turn. Tool calls are
++	// only ever available after execution, so they are always deferred.
++	if onToken != nil {
++		message.Content = ""
++		message.Thinking = ""
++	}
++	if message.Content != "" || message.Thinking != "" || len(message.ToolCalls) > 0 {
++		writeOllamaChatMessage(c, input.Model, message)
++	}
++
++	writeOllamaChatDone(c, input.Model, ollamaDoneReason(choice.FinishReason), execution.Usage, time.Since(startTime))
++	return nil
++}
++
++// selectOllamaChoice picks the single choice the native wire can carry. The
++// engine appends a tool choice after any plain choice, and a native response
++// holds one message, so a tool call always wins.
++func selectOllamaChoice(choices []schema.Choice) (schema.Choice, bool) {
++	for _, choice := range choices {
++		if choice.Message != nil && len(choice.Message.ToolCalls) > 0 {
++			return choice, true
++		}
++	}
++	for _, choice := range choices {
++		if choice.Message != nil {
++			return choice, true
++		}
++	}
++	return schema.Choice{}, false
++}
++
++// ollamaDoneReason maps a canonical finish reason onto Ollama's done_reason.
++// Ollama reports "stop" for a completed turn even when that turn is a tool
++// call; clients branch on the presence of tool_calls, not on this field.
++func ollamaDoneReason(finishReason *string) string {
++	if finishReason == nil {
++		return "stop"
++	}
++	switch *finishReason {
++	case openaiEndpoint.FinishReasonLength:
++		return "length"
++	default:
++		return "stop"
++	}
++}
++
++// buildOllamaChatResponse serializes a canonical choice as the single object a
++// non-streaming /api/chat request returns.
++func buildOllamaChatResponse(
++	modelName string,
++	choice schema.Choice,
++	usage backend.TokenUsage,
++	totalDuration time.Duration,
++) (schema.OllamaChatResponse, error) {
++	message, err := choiceToOllamaMessage(choice)
++	if err != nil {
++		return schema.OllamaChatResponse{}, err
++	}
++
++	return schema.OllamaChatResponse{
++		Model:           modelName,
++		CreatedAt:       time.Now().UTC(),
++		Message:         message,
++		Done:            true,
++		DoneReason:      ollamaDoneReason(choice.FinishReason),
++		TotalDuration:   totalDuration.Nanoseconds(),
++		PromptEvalCount: usage.Prompt,
++		EvalCount:       usage.Completion,
++	}, nil
++}
++
++// writeOllamaChatToken emits one streamed content delta.
++func writeOllamaChatToken(c echo.Context, modelName string, token string) bool {
++	return writeNDJSON(c, schema.OllamaChatResponse{
++		Model:     modelName,
++		CreatedAt: time.Now().UTC(),
++		Message:   schema.OllamaMessage{Role: "assistant", Content: token},
++		Done:      false,
++	})
++}
++
++// writeOllamaChatMessage emits a non-terminal chunk carrying a whole message,
++// used for results the engine can only produce after execution.
++func writeOllamaChatMessage(c echo.Context, modelName string, message schema.OllamaMessage) bool {
++	return writeNDJSON(c, schema.OllamaChatResponse{
++		Model:     modelName,
++		CreatedAt: time.Now().UTC(),
++		Message:   message,
++		Done:      false,
++	})
++}
++
++// writeOllamaChatDone emits the terminal chunk with usage counts.
++func writeOllamaChatDone(
++	c echo.Context,
++	modelName string,
++	doneReason string,
++	usage backend.TokenUsage,
++	totalDuration time.Duration,
++) bool {
++	return writeNDJSON(c, schema.OllamaChatResponse{
++		Model:           modelName,
+ 		CreatedAt:       time.Now().UTC(),
+ 		Message:         schema.OllamaMessage{Role: "assistant", Content: ""},
+ 		Done:            true,
+-		DoneReason:      "stop",
++		DoneReason:      doneReason,
+ 		TotalDuration:   totalDuration.Nanoseconds(),
+-		PromptEvalCount: tokenUsage.Prompt,
+-		EvalCount:       tokenUsage.Completion,
+-	}
+-	writeNDJSON(c, finalChunk)
++		PromptEvalCount: usage.Prompt,
++		EvalCount:       usage.Completion,
++	})
++}
+ 
+-	return nil
++// writeOllamaChatStreamError emits a terminal chunk that reports the failure
++// instead of a successful stop.
++func writeOllamaChatStreamError(c echo.Context, modelName string, message string) bool {
++	return writeNDJSON(c, schema.OllamaChatResponse{
++		Model:      modelName,
++		CreatedAt:  time.Now().UTC(),
++		Done:       true,
++		DoneReason: "error",
++		Error:      message,
++	})
+ }
 diff --git a/core/http/endpoints/ollama/chat_translate.go b/core/http/endpoints/ollama/chat_translate.go
 new file mode 100644
-index 0000000..50738bc
+index 0000000..337769b
 --- /dev/null
 +++ b/core/http/endpoints/ollama/chat_translate.go
-@@ -0,0 +1,351 @@
+@@ -0,0 +1,358 @@
 +package ollama
 +
 +import (
@@ -387,13 +701,20 @@ index 0000000..50738bc
 +
 +// messageContentString reads a canonical message's text, preferring the
 +// staging buffer the templating path populates and falling back to the
-+// serialized Content field.
++// serialized Content field. The chat engine stores generated content as a
++// *string so an empty answer stays distinguishable from an absent one, while
++// inbound requests carry a plain string, so both shapes are accepted.
 +func messageContentString(message *schema.Message) string {
 +	if message.StringContent != "" {
 +		return message.StringContent
 +	}
-+	if text, ok := message.Content.(string); ok {
++	switch text := message.Content.(type) {
++	case string:
 +		return text
++	case *string:
++		if text != nil {
++			return *text
++		}
 +	}
 +	return ""
 +}
@@ -678,6 +999,251 @@ index 0000000..5b2489e
 +	It("rejects a choice with no message", func() {
 +		_, err := choiceToOllamaMessage(schema.Choice{})
 +		Expect(err).To(HaveOccurred())
++	})
++})
+diff --git a/core/http/endpoints/ollama/chat_wire_test.go b/core/http/endpoints/ollama/chat_wire_test.go
+new file mode 100644
+index 0000000..8c1d3d7
+--- /dev/null
++++ b/core/http/endpoints/ollama/chat_wire_test.go
+@@ -0,0 +1,239 @@
++package ollama
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"time"
++
++	"github.com/labstack/echo/v4"
++	"github.com/mudler/LocalAI/core/backend"
++	"github.com/mudler/LocalAI/core/config"
++	"github.com/mudler/LocalAI/core/http/middleware"
++	"github.com/mudler/LocalAI/core/schema"
++	. "github.com/onsi/ginkgo/v2"
++	. "github.com/onsi/gomega"
++)
++
++func newRecorderContext() (echo.Context, *httptest.ResponseRecorder) {
++	e := echo.New()
++	recorder := httptest.NewRecorder()
++	request := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader("{}"))
++	return e.NewContext(request, recorder), recorder
++}
++
++// These specs pin what /api/chat puts on the wire. They exercise the response
++// path alone: no model is loaded and no backend is reached.
++var _ = Describe("Ollama native chat responses", func() {
++	It("serializes a canonical assistant choice as a single native object", func() {
++		content := "hello"
++		stop := "stop"
++		response, err := buildOllamaChatResponse(
++			"qwen3.6:27b",
++			schema.Choice{
++				FinishReason: &stop,
++				Message:      &schema.Message{Role: "assistant", Content: &content},
++			},
++			backend.TokenUsage{Prompt: 11, Completion: 3},
++			time.Second,
++		)
++		Expect(err).NotTo(HaveOccurred())
++		Expect(response.Model).To(Equal("qwen3.6:27b"))
++		Expect(response.Message.Role).To(Equal("assistant"))
++		Expect(response.Message.Content).To(Equal("hello"))
++		Expect(response.Done).To(BeTrue())
++		Expect(response.DoneReason).To(Equal("stop"))
++		Expect(response.PromptEvalCount).To(Equal(11))
++		Expect(response.EvalCount).To(Equal(3))
++	})
++
++	It("serializes a canonical tool choice with structured tool calls and no markup", func() {
++		toolCalls := "tool_calls"
++		response, err := buildOllamaChatResponse(
++			"qwen3.6:27b",
++			schema.Choice{
++				FinishReason: &toolCalls,
++				Message: &schema.Message{
++					Role: "assistant",
++					ToolCalls: []schema.ToolCall{{
++						Type: "function",
++						FunctionCall: schema.FunctionCall{
++							Name:      "get_weather",
++							Arguments: `{"city":"Madison"}`,
++						},
++					}},
++				},
++			},
++			backend.TokenUsage{},
++			time.Second,
++		)
++		Expect(err).NotTo(HaveOccurred())
++
++		encoded, err := json.Marshal(response)
++		Expect(err).NotTo(HaveOccurred())
++		Expect(string(encoded)).NotTo(ContainSubstring("<function="))
++
++		var decoded map[string]any
++		Expect(json.Unmarshal(encoded, &decoded)).To(Succeed())
++		message := decoded["message"].(map[string]any)
++		Expect(message["content"]).To(Equal(""))
++		calls := message["tool_calls"].([]any)
++		Expect(calls).To(HaveLen(1))
++		function := calls[0].(map[string]any)["function"].(map[string]any)
++		Expect(function).To(HaveKeyWithValue("name", "get_weather"))
++		Expect(function["arguments"]).To(Equal(map[string]any{"city": "Madison"}))
++
++		// Ollama reports done_reason "stop" for a completed turn even when
++		// that turn is a tool call; clients branch on tool_calls, not here.
++		Expect(response.DoneReason).To(Equal("stop"))
++	})
++
++	It("retains reasoning in the native thinking field", func() {
++		content := "42"
++		reasoning := "counting"
++		stop := "stop"
++		response, err := buildOllamaChatResponse(
++			"qwen3.6:27b",
++			schema.Choice{
++				FinishReason: &stop,
++				Message: &schema.Message{
++					Role: "assistant", Content: &content, Reasoning: &reasoning,
++				},
++			},
++			backend.TokenUsage{},
++			time.Second,
++		)
++		Expect(err).NotTo(HaveOccurred())
++		Expect(response.Message.Thinking).To(Equal("counting"))
++		Expect(response.Message.Content).To(Equal("42"))
++	})
++
++	It("prefers the tool choice when the engine returns several choices", func() {
++		content := "thinking out loud"
++		stop := "stop"
++		toolCalls := "tool_calls"
++		choice, ok := selectOllamaChoice([]schema.Choice{
++			{FinishReason: &stop, Message: &schema.Message{Role: "assistant", Content: &content}},
++			{FinishReason: &toolCalls, Message: &schema.Message{
++				Role:      "assistant",
++				ToolCalls: []schema.ToolCall{{FunctionCall: schema.FunctionCall{Name: "get_weather"}}},
++			}},
++		})
++		Expect(ok).To(BeTrue())
++		Expect(choice.Message.ToolCalls).To(HaveLen(1))
++	})
++
++	It("reports a max-token stop as done_reason length", func() {
++		content := "truncated"
++		length := "length"
++		response, err := buildOllamaChatResponse(
++			"qwen3.6:27b",
++			schema.Choice{
++				FinishReason: &length,
++				Message:      &schema.Message{Role: "assistant", Content: &content},
++			},
++			backend.TokenUsage{},
++			time.Second,
++		)
++		Expect(err).NotTo(HaveOccurred())
++		Expect(response.DoneReason).To(Equal("length"))
++	})
++
++	It("rejects a canonical tool call whose arguments are not a JSON object", func() {
++		toolCalls := "tool_calls"
++		_, err := buildOllamaChatResponse(
++			"qwen3.6:27b",
++			schema.Choice{
++				FinishReason: &toolCalls,
++				Message: &schema.Message{
++					Role: "assistant",
++					ToolCalls: []schema.ToolCall{{
++						FunctionCall: schema.FunctionCall{Name: "get_weather", Arguments: "not json"},
++					}},
++				},
++			},
++			backend.TokenUsage{},
++			time.Second,
++		)
++		Expect(err).To(HaveOccurred())
++	})
++})
++
++var _ = Describe("Ollama native chat streaming", func() {
++	It("writes newline-delimited JSON and never SSE frames", func() {
++		c, recorder := newRecorderContext()
++
++		Expect(writeOllamaChatToken(c, "qwen3.6:27b", "hel")).To(BeTrue())
++		Expect(writeOllamaChatToken(c, "qwen3.6:27b", "lo")).To(BeTrue())
++		Expect(writeOllamaChatMessage(c, "qwen3.6:27b", schema.OllamaMessage{
++			Role: "assistant",
++			ToolCalls: []any{schema.OllamaToolCall{
++				Function: schema.OllamaToolCallFunction{
++					Name:      "get_weather",
++					Arguments: map[string]any{"city": "Madison"},
++				},
++			}},
++		})).To(BeTrue())
++		Expect(writeOllamaChatDone(
++			c, "qwen3.6:27b", "stop", backend.TokenUsage{Prompt: 4, Completion: 2}, time.Second,
++		)).To(BeTrue())
++
++		body := recorder.Body.String()
++		Expect(body).NotTo(ContainSubstring("data:"))
++
++		lines := strings.Split(strings.TrimRight(body, "\n"), "\n")
++		Expect(lines).To(HaveLen(4))
++
++		var last map[string]any
++		for index, line := range lines {
++			var decoded map[string]any
++			Expect(json.Unmarshal([]byte(line), &decoded)).To(Succeed(), "line %d must be JSON", index)
++			last = decoded
++		}
++		Expect(last).To(HaveKeyWithValue("done", true))
++		Expect(last).To(HaveKeyWithValue("done_reason", "stop"))
++		Expect(last).To(HaveKeyWithValue("prompt_eval_count", float64(4)))
++
++		var toolChunk map[string]any
++		Expect(json.Unmarshal([]byte(lines[2]), &toolChunk)).To(Succeed())
++		Expect(toolChunk).To(HaveKeyWithValue("done", false))
++		message := toolChunk["message"].(map[string]any)
++		Expect(message["tool_calls"]).NotTo(BeEmpty())
++	})
++
++	It("writes an error chunk that does not claim success", func() {
++		c, recorder := newRecorderContext()
++
++		Expect(writeOllamaChatStreamError(c, "qwen3.6:27b", "model inference failed")).To(BeTrue())
++
++		var decoded map[string]any
++		Expect(json.Unmarshal([]byte(strings.TrimSpace(recorder.Body.String())), &decoded)).To(Succeed())
++		Expect(decoded).To(HaveKeyWithValue("done", true))
++		Expect(decoded).To(HaveKeyWithValue("done_reason", "error"))
++		Expect(decoded).To(HaveKeyWithValue("error", "model inference failed"))
++	})
++})
++
++var _ = Describe("Ollama native chat modality preflight", func() {
++	It("returns 400 when a model without vision support is sent an image", func() {
++		c, recorder := newRecorderContext()
++		c.Set(middleware.CONTEXT_LOCALS_KEY_LOCALAI_REQUEST, &schema.OllamaChatRequest{
++			Model:  "gpt-oss:20b",
++			Stream: new(bool),
++			Messages: []schema.OllamaMessage{{
++				Role: "user", Content: "what is this", Images: []string{"AQI="},
++			}},
++		})
++		c.Set(middleware.CONTEXT_LOCALS_KEY_MODEL_CONFIG, &config.ModelConfig{})
++
++		// The preflight runs before any backend work, so nil loaders are
++		// enough to prove the request never reaches inference.
++		Expect(ChatEndpoint(nil, nil, nil, nil)(c)).To(Succeed())
++		Expect(recorder.Code).To(Equal(http.StatusBadRequest))
++
++		var decoded map[string]any
++		Expect(json.Unmarshal(recorder.Body.Bytes(), &decoded)).To(Succeed())
++		Expect(decoded["error"]).To(ContainSubstring("unsupported modality"))
 +	})
 +})
 diff --git a/core/http/endpoints/ollama/embed.go b/core/http/endpoints/ollama/embed.go
@@ -2311,7 +2877,7 @@ index 6e8d976..de39364 100644
  	// Model management endpoints (no model-specific middleware needed)
  	app.GET("/api/tags", ollama.ListModelsEndpoint(application.ModelConfigLoader(), application.ModelLoader()))
 diff --git a/core/schema/ollama.go b/core/schema/ollama.go
-index 8ea414d..a7fdffa 100644
+index 8ea414d..aaa3bb9 100644
 --- a/core/schema/ollama.go
 +++ b/core/schema/ollama.go
 @@ -93,12 +93,42 @@ func jsonNumberToIntPtr(n *json.Number) (*int, error) {
@@ -2371,7 +2937,19 @@ index 8ea414d..a7fdffa 100644
  	// Internal fields
  	Context context.Context    `json:"-"`
  	Cancel  context.CancelFunc `json:"-"`
-@@ -206,6 +242,33 @@ type OllamaEmbedRequest struct {
+@@ -144,6 +180,11 @@ type OllamaChatResponse struct {
+ 	PromptEvalDuration int64         `json:"prompt_eval_duration,omitempty"`
+ 	EvalCount          int           `json:"eval_count,omitempty"`
+ 	EvalDuration       int64         `json:"eval_duration,omitempty"`
++
++	// Error reports a mid-stream failure. A streaming response has already
++	// committed to 200 by the time inference can fail, so the terminal chunk
++	// carries the reason instead of claiming a successful stop.
++	Error string `json:"error,omitempty"`
+ }
+ 
+ // OllamaGenerateRequest represents a request to the Ollama Generate API
+@@ -206,6 +247,33 @@ type OllamaEmbedRequest struct {
  	Options *OllamaOptions `json:"options,omitempty"`
  }
  
@@ -2405,7 +2983,7 @@ index 8ea414d..a7fdffa 100644
  // ModelName implements the LocalAIRequest interface
  func (r *OllamaEmbedRequest) ModelName(s *string) string {
  	if s != nil {
-@@ -253,6 +316,11 @@ type OllamaEmbedResponse struct {
+@@ -253,6 +321,11 @@ type OllamaEmbedResponse struct {
  	PromptEvalCount int         `json:"prompt_eval_count,omitempty"`
  }
  
