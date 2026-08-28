@@ -126,7 +126,7 @@ umask 077
 env_tmp="$(mktemp "${env_file}.XXXXXX")"
 trap 'rm -f "$env_tmp"; cleanup' EXIT
 {
-  printf 'LOCALAI_COMPAT_IMAGE=localai-compat@%s\n' "$image_id"
+  printf 'LOCALAI_COMPAT_IMAGE=%s\n' "$IMAGE_TAG"
   printf 'LOCALAI_COMPAT_IMAGE_ID=%s\n' "$image_id"
   printf 'LOCALAI_SOURCE_COMMIT=%s\n' "$SOURCE_COMMIT"
 } >"$env_tmp"

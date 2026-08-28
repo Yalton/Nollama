@@ -2,6 +2,7 @@
 set -euo pipefail
 
 readonly SOURCE_COMMIT="f7ad3f70eb5d8a0ddf80e08557f0d7df28cf032e"
+readonly IMAGE_TAG="localai-compat:v4.9.0-ollama-compat"
 readonly IMAGE_ID="sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -93,7 +94,7 @@ assert_env_file() {
     printf 'FAIL: expected env file at %s\n' "$path" >&2
     exit 1
   fi
-  grep -Fx "LOCALAI_COMPAT_IMAGE=localai-compat@${IMAGE_ID}" "$path" >/dev/null
+  grep -Fx "LOCALAI_COMPAT_IMAGE=${IMAGE_TAG}" "$path" >/dev/null
   grep -Fx "LOCALAI_COMPAT_IMAGE_ID=${IMAGE_ID}" "$path" >/dev/null
   grep -Fx "LOCALAI_SOURCE_COMMIT=${SOURCE_COMMIT}" "$path" >/dev/null
 }
@@ -105,9 +106,11 @@ assert_env_file "$env_destination"
 compose_config="${test_dir}/compose-config.json"
 "$real_docker" compose --env-file "$env_destination" \
   -f "$compose_file" config --format json >"$compose_config"
-jq -e '
+jq -e --arg image_tag "$IMAGE_TAG" '
   .services["localai-compat"] as $service
-  | ($service.volumes | any(
+  | ($service.image == $image_tag)
+  and ($service.pull_policy == "never")
+  and ($service.volumes | any(
       .source == "/opt/localai/backends"
       and .target == "/backends"
       and .read_only == true

@@ -1,6 +1,7 @@
 services:
   localai-compat:
     image: ${LOCALAI_COMPAT_IMAGE:?run build-patched-image.sh first}
+    pull_policy: never
     container_name: localai-compat
     runtime: nvidia
     gpus: all
