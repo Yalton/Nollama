@@ -2450,16 +2450,19 @@ index 0000000..1a98adb
 +}
 diff --git a/core/http/endpoints/ollama/metadata_test.go b/core/http/endpoints/ollama/metadata_test.go
 new file mode 100644
-index 0000000..a62deb9
+index 0000000..5b43ed0
 --- /dev/null
 +++ b/core/http/endpoints/ollama/metadata_test.go
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,126 @@
 +package ollama
 +
 +import (
++	"encoding/json"
 +	"os"
 +	"path/filepath"
 +	"time"
++
++	"github.com/mudler/LocalAI/core/schema"
 +
 +	. "github.com/onsi/ginkgo/v2"
 +	. "github.com/onsi/gomega"
@@ -2559,8 +2562,26 @@ index 0000000..a62deb9
 +		Expect(ollamaCompatVersion()).To(Equal(defaultOllamaCompatVersion))
 +	})
 +})
++
++var _ = Describe("Ollama empty listings", func() {
++	It("marshals an empty model list as an array, never as null", func() {
++		encoded, err := json.Marshal(schema.OllamaListResponse{Models: []schema.OllamaModelEntry{}})
++		Expect(err).NotTo(HaveOccurred())
++		Expect(string(encoded)).To(ContainSubstring(`"models":[]`))
++
++		encoded, err = json.Marshal(schema.OllamaPsResponse{Models: []schema.OllamaPsEntry{}})
++		Expect(err).NotTo(HaveOccurred())
++		Expect(string(encoded)).To(ContainSubstring(`"models":[]`))
++	})
++
++	It("shows what a nil slice would have produced, which clients cannot iterate", func() {
++		encoded, err := json.Marshal(schema.OllamaPsResponse{})
++		Expect(err).NotTo(HaveOccurred())
++		Expect(string(encoded)).To(ContainSubstring(`"models":null`))
++	})
++})
 diff --git a/core/http/endpoints/ollama/models.go b/core/http/endpoints/ollama/models.go
-index 60e58b9..c7ad685 100644
+index 60e58b9..57548f1 100644
 --- a/core/http/endpoints/ollama/models.go
 +++ b/core/http/endpoints/ollama/models.go
 @@ -1,7 +1,6 @@
@@ -2580,7 +2601,18 @@ index 60e58b9..c7ad685 100644
  // ListModelsEndpoint handles Ollama-compatible GET /api/tags
  func ListModelsEndpoint(bcl *config.ModelConfigLoader, ml *model.ModelLoader) echo.HandlerFunc {
  	return func(c echo.Context) error {
-@@ -30,15 +27,15 @@ func ListModelsEndpoint(bcl *config.ModelConfigLoader, ml *model.ModelLoader) ec
+@@ -23,22 +20,25 @@ func ListModelsEndpoint(bcl *config.ModelConfigLoader, ml *model.ModelLoader) ec
+ 			return ollamaError(c, 500, fmt.Sprintf("failed to list models: %v", err))
+ 		}
+ 
+-		var models []schema.OllamaModelEntry
++		// Initialised rather than declared nil: a nil slice marshals to
++		// null, and Ollama always sends an array here. A client that iterates
++		// models without a null check breaks on an empty server.
++		models := []schema.OllamaModelEntry{}
+ 		for _, name := range modelNames {
+ 			ollamaName := name
+ 			if !strings.Contains(ollamaName, ":") {
  				ollamaName += ":latest"
  			}
  
@@ -2600,7 +2632,7 @@ index 60e58b9..c7ad685 100644
  				Details:      details,
  				Capabilities: caps,
  			}
-@@ -65,10 +62,7 @@ func ShowModelEndpoint(bcl *config.ModelConfigLoader) echo.HandlerFunc {
+@@ -65,10 +65,7 @@ func ShowModelEndpoint(bcl *config.ModelConfigLoader) echo.HandlerFunc {
  			return ollamaError(c, 400, "name is required")
  		}
  
@@ -2612,7 +2644,19 @@ index 60e58b9..c7ad685 100644
  		if !exists {
  			return ollamaError(c, 404, fmt.Sprintf("model '%s' not found", name))
  		}
-@@ -99,15 +93,22 @@ func ListRunningEndpoint(bcl *config.ModelConfigLoader, ml *model.ModelLoader) e
+@@ -91,7 +88,10 @@ func ListRunningEndpoint(bcl *config.ModelConfigLoader, ml *model.ModelLoader) e
+ 	return func(c echo.Context) error {
+ 		loadedModels := ml.ListLoadedModels()
+ 
+-		var models []schema.OllamaPsEntry
++		// Same reason as /api/tags: an idle server must answer with an empty
++		// array, not null. This is the common case here, because keep_alive 0
++		// unloads the model as soon as the response is written.
++		models := []schema.OllamaPsEntry{}
+ 		for _, m := range loadedModels {
+ 			name := m.ID
+ 			ollamaName := name
+@@ -99,15 +99,22 @@ func ListRunningEndpoint(bcl *config.ModelConfigLoader, ml *model.ModelLoader) e
  				ollamaName += ":latest"
  			}
  
@@ -2638,7 +2682,7 @@ index 60e58b9..c7ad685 100644
  				Capabilities: caps,
  			}
  			models = append(models, entry)
-@@ -120,7 +121,7 @@ func ListRunningEndpoint(bcl *config.ModelConfigLoader, ml *model.ModelLoader) e
+@@ -120,7 +127,7 @@ func ListRunningEndpoint(bcl *config.ModelConfigLoader, ml *model.ModelLoader) e
  // VersionEndpoint handles Ollama-compatible GET /api/version
  func VersionEndpoint() echo.HandlerFunc {
  	return func(c echo.Context) error {
@@ -2647,7 +2691,7 @@ index 60e58b9..c7ad685 100644
  	}
  }
  
-@@ -134,15 +135,40 @@ func HeartbeatEndpoint() echo.HandlerFunc {
+@@ -134,15 +141,40 @@ func HeartbeatEndpoint() echo.HandlerFunc {
  // modelMetaFromConfig fetches the ModelConfig for `name` and derives both the
  // Ollama details block and capability list. Returns zero values when the model
  // is not configured.

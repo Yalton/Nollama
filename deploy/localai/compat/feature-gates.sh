@@ -110,7 +110,18 @@ finish() {
 request() {
   local method=$1 route=$2 request_body=$3 response_body=$4
   local curl_meta curl_rc
-  if [[ $method == GET ]]; then
+  # GET and HEAD carry no body. Every other method sends one, and must be
+  # named explicitly: issuing a DELETE probe as a POST tests nothing and
+  # reports the resulting 405 as if the route were broken.
+  if [[ $method == HEAD ]]; then
+    if curl_meta=$(curl -sS --connect-timeout 5 --max-time "$curl_max_time" \
+      -I -o "$response_body" -w '%{http_code} %{time_total}' "$base_url$route" \
+      2>>"$tmp_root/curl-errors"); then
+      curl_rc=0
+    else
+      curl_rc=$?
+    fi
+  elif [[ $method == GET ]]; then
     if curl_meta=$(curl -sS --connect-timeout 5 --max-time "$curl_max_time" \
       -o "$response_body" -w '%{http_code} %{time_total}' "$base_url$route" \
       2>>"$tmp_root/curl-errors"); then
@@ -120,7 +131,7 @@ request() {
     fi
   else
     if curl_meta=$(curl -sS --connect-timeout 5 --max-time "$curl_max_time" \
-      -H 'Content-Type: application/json' --data-binary "@$request_body" \
+      -X "$method" -H 'Content-Type: application/json' --data-binary "@$request_body" \
       -o "$response_body" -w '%{http_code} %{time_total}' "$base_url$route" \
       2>>"$tmp_root/curl-errors"); then
       curl_rc=0
@@ -846,7 +857,9 @@ assert_tags_metadata() {
     (.models | all(
       (.size | type == "number" and . > 0) and
       (.digest | type == "string" and test("^sha256:[0-9a-f]{64}$")) and
-      (.modified_at | type == "string" and (fromdateiso8601? // 0) > 0)
+      (.modified_at | type == "string"
+        and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}")
+        and (startswith("0001-01-01") | not))
     ))
   ' "$body" >/dev/null
 }
@@ -945,6 +958,15 @@ gate_metadata() {
   local warm_payload="$tmp_root/metadata-warm.json" warm_response="$tmp_root/metadata-warm-response.json"
   write_generate_payload 'qwen3.6:27b' plain "$warm_payload"
   request_expect_2xx POST /api/generate "$warm_payload" "$warm_response" || :
+
+  # A client iterates this field, so an idle server must answer [] not null.
+  response="$tmp_root/metadata-ps-empty.json"
+  if request_expect_2xx GET /api/ps '' "$response" \
+    && jq -e '.models | type == "array"' "$response" >/dev/null; then
+    record_body_result metadata - /api/ps list_is_array PASS "$response" - - - -
+  else
+    record_body_result metadata - /api/ps list_is_array BLOCKED "$response" - - - contract_failure
+  fi
 
   response="$tmp_root/metadata-ps.json"
   if request_expect_2xx GET /api/ps '' "$response" \
