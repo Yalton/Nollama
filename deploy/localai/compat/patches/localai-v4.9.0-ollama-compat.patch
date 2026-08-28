@@ -356,10 +356,10 @@ index bddbabf..30a7e03 100644
  }
 diff --git a/core/http/endpoints/ollama/chat_translate.go b/core/http/endpoints/ollama/chat_translate.go
 new file mode 100644
-index 0000000..337769b
+index 0000000..9e5e4b5
 --- /dev/null
 +++ b/core/http/endpoints/ollama/chat_translate.go
-@@ -0,0 +1,358 @@
+@@ -0,0 +1,370 @@
 +package ollama
 +
 +import (
@@ -426,31 +426,43 @@ index 0000000..337769b
 +		}
 +	}
 +
-+	// Ollama's tri-state `think` maps onto the enable_thinking chat-template
-+	// kwarg. Leaving Metadata unset when think is absent preserves the model
-+	// configuration's own reasoning default.
-+	if input.Think != nil {
-+		request.Metadata = map[string]string{
-+			"enable_thinking": fmt.Sprintf("%t", *input.Think),
-+		}
-+	}
-+
-+	if input.Options != nil {
-+		request.Temperature = input.Options.Temperature
-+		request.TopP = input.Options.TopP
-+		request.TopK = input.Options.TopK
-+		request.RepeatPenalty = input.Options.RepeatPenalty
-+		request.RepeatLastN = input.Options.RepeatLastN
-+		request.Seed = input.Options.Seed
-+		if input.Options.NumPredict != nil {
-+			request.Maxtokens = input.Options.NumPredict
-+		}
-+		if len(input.Options.Stop) > 0 {
-+			request.Stop = input.Options.Stop
-+		}
-+	}
++	applyOllamaThinking(request, input.Think)
++	applyOllamaGenerationOptions(request, input.Options)
 +
 +	return request, nil
++}
++
++// applyOllamaThinking maps Ollama's tri-state `think` onto the enable_thinking
++// chat-template kwarg. Leaving Metadata unset when think is absent preserves
++// the model configuration's own reasoning default.
++func applyOllamaThinking(request *schema.OpenAIRequest, think *bool) {
++	if think == nil {
++		return
++	}
++	request.Metadata = map[string]string{
++		"enable_thinking": fmt.Sprintf("%t", *think),
++	}
++}
++
++// applyOllamaGenerationOptions copies the native options block onto the
++// canonical request. /api/chat and /api/generate share one options shape, so
++// they share this mapping rather than maintaining two copies that drift.
++func applyOllamaGenerationOptions(request *schema.OpenAIRequest, options *schema.OllamaOptions) {
++	if options == nil {
++		return
++	}
++	request.Temperature = options.Temperature
++	request.TopP = options.TopP
++	request.TopK = options.TopK
++	request.RepeatPenalty = options.RepeatPenalty
++	request.RepeatLastN = options.RepeatLastN
++	request.Seed = options.Seed
++	if options.NumPredict != nil {
++		request.Maxtokens = options.NumPredict
++	}
++	if len(options.Stop) > 0 {
++		request.Stop = options.Stop
++	}
 +}
 +
 +// ollamaMessagesToOpenAI converts native Ollama messages into canonical
@@ -1367,6 +1379,651 @@ index 2d7428b..2358999 100644
 +
 +	return allEmbeddings, promptEvalCount, nil
 +}
+diff --git a/core/http/endpoints/ollama/generate.go b/core/http/endpoints/ollama/generate.go
+index b098b97..d9fb2de 100644
+--- a/core/http/endpoints/ollama/generate.go
++++ b/core/http/endpoints/ollama/generate.go
+@@ -11,11 +11,15 @@ import (
+ 	"github.com/mudler/LocalAI/core/http/middleware"
+ 	"github.com/mudler/LocalAI/core/schema"
+ 	"github.com/mudler/LocalAI/core/templates"
++	"github.com/mudler/LocalAI/pkg/functions"
+ 	"github.com/mudler/LocalAI/pkg/model"
+ 	"github.com/mudler/xlog"
+ )
+ 
+-// GenerateEndpoint handles Ollama-compatible /api/generate requests
++// GenerateEndpoint handles Ollama-compatible /api/generate requests. Like
++// /api/chat it translates into the canonical request and runs the shared chat
++// engine, so format, images, thinking and finish reasons behave identically on
++// both native routes.
+ func GenerateEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator *templates.Evaluator, appConfig *config.ApplicationConfig) echo.HandlerFunc {
+ 	return func(c echo.Context) error {
+ 		input, ok := c.Get(middleware.CONTEXT_LOCALS_KEY_LOCALAI_REQUEST).(*schema.OllamaGenerateRequest)
+@@ -28,7 +32,8 @@ func GenerateEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evalu
+ 			return ollamaError(c, 400, "model configuration not found")
+ 		}
+ 
+-		// Handle empty prompt — return immediately with "load" reason
++		// An empty prompt is Ollama's model-preload request: it loads the
++		// model and reports "load" without generating.
+ 		if input.Prompt == "" {
+ 			resp := schema.OllamaGenerateResponse{
+ 				Model:      input.Model,
+@@ -47,133 +52,182 @@ func GenerateEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evalu
+ 
+ 		applyOllamaOptions(input.Options, cfg)
+ 
+-		// Build messages from prompt
+-		var messages []schema.Message
+-		if input.System != "" {
+-			messages = append(messages, schema.Message{
+-				Role:          "system",
+-				StringContent: input.System,
+-				Content:       input.System,
+-			})
++		openAIReq, err := translateOllamaGenerateRequest(input)
++		if err != nil {
++			return ollamaError(c, 400, err.Error())
+ 		}
+-		messages = append(messages, schema.Message{
+-			Role:          "user",
+-			StringContent: input.Prompt,
+-			Content:       input.Prompt,
+-		})
+-
+-		openAIReq := &schema.OpenAIRequest{
+-			PredictionOptions: schema.PredictionOptions{
+-				BasicModelRequest: schema.BasicModelRequest{Model: input.Model},
+-			},
+-			Messages: messages,
+-			Stream:   input.IsStream(),
+-			Context:  input.Ctx,
+-			Cancel:   input.Cancel,
++
++		engine := &openaiEndpoint.ChatEngine{
++			ModelConfigLoader: cl,
++			ModelLoader:       ml,
++			Evaluator:         evaluator,
++			ApplicationConfig: appConfig,
+ 		}
+ 
+-		if input.Options != nil {
+-			openAIReq.Temperature = input.Options.Temperature
+-			openAIReq.TopP = input.Options.TopP
+-			openAIReq.TopK = input.Options.TopK
+-			openAIReq.RepeatPenalty = input.Options.RepeatPenalty
+-			if input.Options.NumPredict != nil {
+-				openAIReq.Maxtokens = input.Options.NumPredict
+-			}
+-			if len(input.Options.Stop) > 0 {
+-				openAIReq.Stop = input.Options.Stop
+-			}
++		predInput, funcs, useFunctions, err := engine.Prepare(openAIReq, cfg)
++		if err != nil {
++			return ollamaChatError(c, err)
+ 		}
+ 
+-		var predInput string
++		// Raw mode sends the prompt to the backend verbatim. Preparation still
++		// runs, because the grammar, modality preflight and per-request config
++		// merge apply regardless of who wrote the prompt; only the templated
++		// text is discarded.
+ 		if input.Raw {
+-			// Raw mode: skip chat template, use prompt directly
+ 			predInput = input.Prompt
+-		} else {
+-			predInput = evaluator.TemplateMessages(*openAIReq, openAIReq.Messages, cfg, nil, false)
+ 		}
+ 		xlog.Debug("Ollama Generate - Prompt", "prompt_len", len(predInput), "raw", input.Raw)
+ 
+ 		if input.IsStream() {
+-			return handleOllamaGenerateStream(c, input, cfg, ml, cl, appConfig, predInput, openAIReq)
++			return handleOllamaGenerateStream(c, input, cfg, engine, predInput, openAIReq, funcs, useFunctions)
+ 		}
+ 
+-		return handleOllamaGenerateNonStream(c, input, cfg, ml, cl, appConfig, predInput, openAIReq)
++		return handleOllamaGenerateNonStream(c, input, cfg, engine, predInput, openAIReq, funcs, useFunctions)
+ 	}
+ }
+ 
+-func handleOllamaGenerateNonStream(c echo.Context, input *schema.OllamaGenerateRequest, cfg *config.ModelConfig, ml *model.ModelLoader, cl *config.ModelConfigLoader, appConfig *config.ApplicationConfig, predInput string, openAIReq *schema.OpenAIRequest) error {
++func handleOllamaGenerateNonStream(
++	c echo.Context,
++	input *schema.OllamaGenerateRequest,
++	cfg *config.ModelConfig,
++	engine *openaiEndpoint.ChatEngine,
++	predInput string,
++	openAIReq *schema.OpenAIRequest,
++	funcs functions.Functions,
++	useFunctions bool,
++) error {
+ 	startTime := time.Now()
+-	var result string
+-
+-	cb := func(s string, choices *[]schema.Choice) {
+-		result = s
+-	}
+ 
+-	_, tokenUsage, _, err := openaiEndpoint.ComputeChoices(openAIReq, predInput, cfg, cl, appConfig, ml, cb, nil)
++	execution, err := engine.Execute(openAIReq, cfg, predInput, funcs, useFunctions, nil)
+ 	if err != nil {
+-		xlog.Error("Ollama generate inference failed", "error", err)
+-		return ollamaError(c, 500, fmt.Sprintf("model inference failed: %v", err))
++		return ollamaChatError(c, err)
+ 	}
+ 
+-	totalDuration := time.Since(startTime)
++	choice, ok := selectOllamaChoice(execution.Choices)
++	if !ok {
++		xlog.Error("Ollama generate produced no usable choice", "model", input.Model)
++		return ollamaError(c, 500, "model produced no response")
++	}
+ 
+-	resp := schema.OllamaGenerateResponse{
+-		Model:           input.Model,
+-		CreatedAt:       time.Now().UTC(),
+-		Response:        result,
+-		Done:            true,
+-		DoneReason:      "stop",
+-		TotalDuration:   totalDuration.Nanoseconds(),
+-		PromptEvalCount: tokenUsage.Prompt,
+-		EvalCount:       tokenUsage.Completion,
++	response, err := buildOllamaGenerateResponse(input.Model, choice, execution.Usage, time.Since(startTime))
++	if err != nil {
++		xlog.Error("Ollama generate response serialization failed", "error", err)
++		return ollamaError(c, 500, fmt.Sprintf("response serialization failed: %v", err))
+ 	}
+ 
+-	return c.JSON(200, resp)
++	return c.JSON(200, response)
+ }
+ 
+-func handleOllamaGenerateStream(c echo.Context, input *schema.OllamaGenerateRequest, cfg *config.ModelConfig, ml *model.ModelLoader, cl *config.ModelConfigLoader, appConfig *config.ApplicationConfig, predInput string, openAIReq *schema.OpenAIRequest) error {
++func handleOllamaGenerateStream(
++	c echo.Context,
++	input *schema.OllamaGenerateRequest,
++	cfg *config.ModelConfig,
++	engine *openaiEndpoint.ChatEngine,
++	predInput string,
++	openAIReq *schema.OpenAIRequest,
++	funcs functions.Functions,
++	useFunctions bool,
++) error {
+ 	c.Response().Header().Set("Content-Type", "application/x-ndjson")
+ 	c.Response().Header().Set("Cache-Control", "no-cache")
+ 	c.Response().Header().Set("Connection", "keep-alive")
+ 
+ 	startTime := time.Now()
+ 
+-	tokenCallback := func(token string, usage backend.TokenUsage) bool {
+-		chunk := schema.OllamaGenerateResponse{
+-			Model:     input.Model,
+-			CreatedAt: time.Now().UTC(),
+-			Response:  token,
+-			Done:      false,
+-		}
+-		return writeNDJSON(c, chunk)
++	onToken := func(token string, _ backend.TokenUsage) bool {
++		return writeOllamaGenerateToken(c, input.Model, token)
+ 	}
+ 
+-	_, tokenUsage, _, err := openaiEndpoint.ComputeChoices(openAIReq, predInput, cfg, cl, appConfig, ml, func(s string, choices *[]schema.Choice) {}, tokenCallback)
++	execution, err := engine.Execute(openAIReq, cfg, predInput, funcs, useFunctions, onToken)
+ 	if err != nil {
+ 		xlog.Error("Ollama generate stream inference failed", "error", err)
+-		errChunk := schema.OllamaGenerateResponse{
+-			Model:      input.Model,
+-			CreatedAt:  time.Now().UTC(),
+-			Done:       true,
+-			DoneReason: "error",
++		writeOllamaGenerateStreamError(c, input.Model, fmt.Sprintf("model inference failed: %v", err))
++		return nil
++	}
++
++	// A cancelled request has no result worth reporting, and a done chunk
++	// would tell the client the turn completed normally.
++	if openAIReq.Context != nil && openAIReq.Context.Err() != nil {
++		xlog.Debug("Ollama generate stream cancelled", "model", input.Model)
++		if openAIReq.Cancel != nil {
++			openAIReq.Cancel()
+ 		}
+-		writeNDJSON(c, errChunk)
+ 		return nil
+ 	}
+ 
+-	totalDuration := time.Since(startTime)
+-	finalChunk := schema.OllamaGenerateResponse{
+-		Model:           input.Model,
++	doneReason := "stop"
++	if choice, ok := selectOllamaChoice(execution.Choices); ok {
++		doneReason = ollamaDoneReason(choice.FinishReason)
++	}
++
++	writeOllamaGenerateDone(c, input.Model, doneReason, execution.Usage, time.Since(startTime))
++	return nil
++}
++
++// buildOllamaGenerateResponse serializes a canonical choice as the single
++// object a non-streaming /api/generate request returns.
++func buildOllamaGenerateResponse(
++	modelName string,
++	choice schema.Choice,
++	usage backend.TokenUsage,
++	totalDuration time.Duration,
++) (schema.OllamaGenerateResponse, error) {
++	message, err := choiceToOllamaMessage(choice)
++	if err != nil {
++		return schema.OllamaGenerateResponse{}, err
++	}
++
++	return schema.OllamaGenerateResponse{
++		Model:           modelName,
++		CreatedAt:       time.Now().UTC(),
++		Response:        message.Content,
++		Thinking:        message.Thinking,
++		Done:            true,
++		DoneReason:      ollamaDoneReason(choice.FinishReason),
++		TotalDuration:   totalDuration.Nanoseconds(),
++		PromptEvalCount: usage.Prompt,
++		EvalCount:       usage.Completion,
++	}, nil
++}
++
++// writeOllamaGenerateToken emits one streamed response delta.
++func writeOllamaGenerateToken(c echo.Context, modelName string, token string) bool {
++	return writeNDJSON(c, schema.OllamaGenerateResponse{
++		Model:     modelName,
++		CreatedAt: time.Now().UTC(),
++		Response:  token,
++		Done:      false,
++	})
++}
++
++// writeOllamaGenerateDone emits the terminal chunk with usage counts.
++func writeOllamaGenerateDone(
++	c echo.Context,
++	modelName string,
++	doneReason string,
++	usage backend.TokenUsage,
++	totalDuration time.Duration,
++) bool {
++	return writeNDJSON(c, schema.OllamaGenerateResponse{
++		Model:           modelName,
+ 		CreatedAt:       time.Now().UTC(),
+ 		Response:        "",
+ 		Done:            true,
+-		DoneReason:      "stop",
++		DoneReason:      doneReason,
+ 		TotalDuration:   totalDuration.Nanoseconds(),
+-		PromptEvalCount: tokenUsage.Prompt,
+-		EvalCount:       tokenUsage.Completion,
+-	}
+-	writeNDJSON(c, finalChunk)
++		PromptEvalCount: usage.Prompt,
++		EvalCount:       usage.Completion,
++	})
++}
+ 
+-	return nil
++// writeOllamaGenerateStreamError emits a terminal chunk that reports the
++// failure instead of a successful stop.
++func writeOllamaGenerateStreamError(c echo.Context, modelName string, message string) bool {
++	return writeNDJSON(c, schema.OllamaGenerateResponse{
++		Model:      modelName,
++		CreatedAt:  time.Now().UTC(),
++		Done:       true,
++		DoneReason: "error",
++		Error:      message,
++	})
+ }
+diff --git a/core/http/endpoints/ollama/generate_translate.go b/core/http/endpoints/ollama/generate_translate.go
+new file mode 100644
+index 0000000..7af2cb7
+--- /dev/null
++++ b/core/http/endpoints/ollama/generate_translate.go
+@@ -0,0 +1,60 @@
++package ollama
++
++import (
++	"fmt"
++
++	"github.com/mudler/LocalAI/core/schema"
++)
++
++// translateOllamaGenerateRequest converts a native /api/generate request into
++// the canonical request the shared chat engine consumes. /api/generate is a
++// single-turn chat: the optional system string and the prompt become messages,
++// and everything else — format, think, images, options — maps exactly as it
++// does for /api/chat. It is pure: no model configuration, no backend.
++func translateOllamaGenerateRequest(input *schema.OllamaGenerateRequest) (*schema.OpenAIRequest, error) {
++	if input == nil {
++		return nil, fmt.Errorf("ollama generate request is nil")
++	}
++
++	var messages []schema.Message
++	if input.System != "" {
++		messages = append(messages, schema.Message{
++			Role:          "system",
++			StringContent: input.System,
++			Content:       input.System,
++		})
++	}
++
++	prompt := schema.Message{
++		Role:          "user",
++		StringContent: input.Prompt,
++		Content:       input.Prompt,
++	}
++	for _, image := range input.Images {
++		prompt.StringImages = append(prompt.StringImages, normalizeOllamaImage(image))
++	}
++	messages = append(messages, prompt)
++
++	request := &schema.OpenAIRequest{
++		PredictionOptions: schema.PredictionOptions{
++			BasicModelRequest: schema.BasicModelRequest{Model: input.Model},
++		},
++		Messages: messages,
++		Stream:   input.IsStream(),
++		Context:  input.Ctx,
++		Cancel:   input.Cancel,
++	}
++
++	responseFormat, err := ollamaFormatToOpenAI(input.Format)
++	if err != nil {
++		return nil, err
++	}
++	if responseFormat != nil {
++		request.ResponseFormat = responseFormat
++	}
++
++	applyOllamaThinking(request, input.Think)
++	applyOllamaGenerationOptions(request, input.Options)
++
++	return request, nil
++}
+diff --git a/core/http/endpoints/ollama/generate_translate_test.go b/core/http/endpoints/ollama/generate_translate_test.go
+new file mode 100644
+index 0000000..3033be5
+--- /dev/null
++++ b/core/http/endpoints/ollama/generate_translate_test.go
+@@ -0,0 +1,121 @@
++package ollama
++
++import (
++	"github.com/mudler/LocalAI/core/schema"
++	. "github.com/onsi/ginkgo/v2"
++	. "github.com/onsi/gomega"
++)
++
++// /api/generate carried the same defect /api/chat did: it built a canonical
++// request from the prompt and scalar options only, so format was declared on
++// the wire and never read, images had nowhere to go, and the canonical choices
++// were discarded in favour of raw callback text. These specs pin the
++// translation with no model load.
++var _ = Describe("Ollama native generate request translation", func() {
++	It("maps system and prompt onto canonical messages", func() {
++		request, err := translateOllamaGenerateRequest(&schema.OllamaGenerateRequest{
++			Model:  "qwen3.6:27b",
++			System: "you are terse",
++			Prompt: "say OK",
++		})
++		Expect(err).NotTo(HaveOccurred())
++		Expect(request.Model).To(Equal("qwen3.6:27b"))
++		Expect(request.Messages).To(HaveLen(2))
++		Expect(request.Messages[0].Role).To(Equal("system"))
++		Expect(request.Messages[0].StringContent).To(Equal("you are terse"))
++		Expect(request.Messages[1].Role).To(Equal("user"))
++		Expect(request.Messages[1].StringContent).To(Equal("say OK"))
++	})
++
++	It("omits the system message when none is supplied", func() {
++		request, err := translateOllamaGenerateRequest(&schema.OllamaGenerateRequest{
++			Model: "qwen3.6:27b", Prompt: "say OK",
++		})
++		Expect(err).NotTo(HaveOccurred())
++		Expect(request.Messages).To(HaveLen(1))
++		Expect(request.Messages[0].Role).To(Equal("user"))
++	})
++
++	It("maps a schema format onto the canonical response format", func() {
++		request, err := translateOllamaGenerateRequest(&schema.OllamaGenerateRequest{
++			Model:  "qwen3.6:27b",
++			Prompt: "return the object",
++			Format: map[string]any{
++				"type": "object",
++				"properties": map[string]any{
++					"answer": map[string]any{"type": "string", "enum": []any{"OK"}},
++				},
++			},
++		})
++		Expect(err).NotTo(HaveOccurred())
++		responseFormat, ok := request.ResponseFormat.(map[string]any)
++		Expect(ok).To(BeTrue())
++		Expect(responseFormat).To(HaveKeyWithValue("type", "json_schema"))
++	})
++
++	It("maps format json onto a json_object response format", func() {
++		request, err := translateOllamaGenerateRequest(&schema.OllamaGenerateRequest{
++			Model: "qwen3.6:27b", Prompt: "return json", Format: "json",
++		})
++		Expect(err).NotTo(HaveOccurred())
++		Expect(request.ResponseFormat).To(Equal(map[string]any{"type": "json_object"}))
++	})
++
++	It("rejects a malformed format instead of generating unconstrained", func() {
++		_, err := translateOllamaGenerateRequest(&schema.OllamaGenerateRequest{
++			Model: "qwen3.6:27b", Prompt: "x", Format: 42,
++		})
++		Expect(err).To(MatchError(ContainSubstring("format")))
++	})
++
++	It("maps think onto the thinking metadata and omits it when unset", func() {
++		enabled, err := translateOllamaGenerateRequest(&schema.OllamaGenerateRequest{
++			Model: "qwen3.6:27b", Prompt: "x", Think: ptr(true),
++		})
++		Expect(err).NotTo(HaveOccurred())
++		Expect(enabled.Metadata).To(HaveKeyWithValue("enable_thinking", "true"))
++
++		unset, err := translateOllamaGenerateRequest(&schema.OllamaGenerateRequest{
++			Model: "qwen3.6:27b", Prompt: "x",
++		})
++		Expect(err).NotTo(HaveOccurred())
++		Expect(unset.Metadata).To(BeEmpty())
++	})
++
++	It("carries native images as raw base64 on the prompt message", func() {
++		request, err := translateOllamaGenerateRequest(&schema.OllamaGenerateRequest{
++			Model:  "qwen3.6:27b",
++			Prompt: "what is this",
++			Images: []string{"AQI=", "data:image/png;base64,AQI="},
++		})
++		Expect(err).NotTo(HaveOccurred())
++		Expect(request.Messages).To(HaveLen(1))
++		Expect(request.Messages[0].StringImages).To(Equal([]string{"AQI=", "AQI="}))
++	})
++
++	It("copies generation options onto the canonical request", func() {
++		request, err := translateOllamaGenerateRequest(&schema.OllamaGenerateRequest{
++			Model:  "qwen3.6:27b",
++			Prompt: "x",
++			Options: &schema.OllamaOptions{
++				Seed:          ptr(7),
++				NumPredict:    ptr(32),
++				Temperature:   ptr(0.25),
++				TopP:          ptr(0.8),
++				TopK:          ptr(20),
++				RepeatPenalty: 1.15,
++				RepeatLastN:   64,
++				Stop:          []string{"</done>"},
++			},
++		})
++		Expect(err).NotTo(HaveOccurred())
++		Expect(request.Seed).To(HaveValue(Equal(7)))
++		Expect(request.Maxtokens).To(HaveValue(Equal(32)))
++		Expect(request.Temperature).To(HaveValue(Equal(0.25)))
++		Expect(request.TopP).To(HaveValue(Equal(0.8)))
++		Expect(request.TopK).To(HaveValue(Equal(20)))
++		Expect(request.RepeatPenalty).To(Equal(1.15))
++		Expect(request.RepeatLastN).To(Equal(64))
++		Expect(request.Stop).To(Equal([]string{"</done>"}))
++	})
++})
+diff --git a/core/http/endpoints/ollama/generate_wire_test.go b/core/http/endpoints/ollama/generate_wire_test.go
+new file mode 100644
+index 0000000..e0d1409
+--- /dev/null
++++ b/core/http/endpoints/ollama/generate_wire_test.go
+@@ -0,0 +1,148 @@
++package ollama
++
++import (
++	"encoding/json"
++	"net/http"
++	"strings"
++	"time"
++
++	"github.com/mudler/LocalAI/core/backend"
++	"github.com/mudler/LocalAI/core/config"
++	"github.com/mudler/LocalAI/core/http/middleware"
++	"github.com/mudler/LocalAI/core/schema"
++	. "github.com/onsi/ginkgo/v2"
++	. "github.com/onsi/gomega"
++)
++
++// These specs pin what /api/generate puts on the wire, with no backend.
++var _ = Describe("Ollama native generate responses", func() {
++	It("serializes a canonical choice as a single native object", func() {
++		content := "OK"
++		stop := "stop"
++		response, err := buildOllamaGenerateResponse(
++			"qwen3.6:27b",
++			schema.Choice{
++				FinishReason: &stop,
++				Message:      &schema.Message{Role: "assistant", Content: &content},
++			},
++			backend.TokenUsage{Prompt: 9, Completion: 1},
++			time.Second,
++		)
++		Expect(err).NotTo(HaveOccurred())
++		Expect(response.Model).To(Equal("qwen3.6:27b"))
++		Expect(response.Response).To(Equal("OK"))
++		Expect(response.Done).To(BeTrue())
++		Expect(response.DoneReason).To(Equal("stop"))
++		Expect(response.PromptEvalCount).To(Equal(9))
++		Expect(response.EvalCount).To(Equal(1))
++	})
++
++	It("retains reasoning in the native thinking field", func() {
++		content := "42"
++		reasoning := "counting"
++		stop := "stop"
++		response, err := buildOllamaGenerateResponse(
++			"qwen3.6:27b",
++			schema.Choice{
++				FinishReason: &stop,
++				Message: &schema.Message{
++					Role: "assistant", Content: &content, Reasoning: &reasoning,
++				},
++			},
++			backend.TokenUsage{},
++			time.Second,
++		)
++		Expect(err).NotTo(HaveOccurred())
++		Expect(response.Thinking).To(Equal("counting"))
++		Expect(response.Response).To(Equal("42"))
++	})
++
++	It("reports a max-token stop as done_reason length", func() {
++		content := "truncated"
++		length := "length"
++		response, err := buildOllamaGenerateResponse(
++			"qwen3.6:27b",
++			schema.Choice{
++				FinishReason: &length,
++				Message:      &schema.Message{Role: "assistant", Content: &content},
++			},
++			backend.TokenUsage{},
++			time.Second,
++		)
++		Expect(err).NotTo(HaveOccurred())
++		Expect(response.DoneReason).To(Equal("length"))
++	})
++
++	It("rejects a choice with no message", func() {
++		_, err := buildOllamaGenerateResponse(
++			"qwen3.6:27b", schema.Choice{}, backend.TokenUsage{}, time.Second)
++		Expect(err).To(HaveOccurred())
++	})
++})
++
++var _ = Describe("Ollama native generate streaming", func() {
++	It("writes newline-delimited JSON and never SSE frames", func() {
++		c, recorder := newRecorderContext()
++
++		Expect(writeOllamaGenerateToken(c, "qwen3.6:27b", "O")).To(BeTrue())
++		Expect(writeOllamaGenerateToken(c, "qwen3.6:27b", "K")).To(BeTrue())
++		Expect(writeOllamaGenerateDone(
++			c, "qwen3.6:27b", "stop", backend.TokenUsage{Prompt: 4, Completion: 2}, time.Second,
++		)).To(BeTrue())
++
++		body := recorder.Body.String()
++		Expect(body).NotTo(ContainSubstring("data:"))
++
++		lines := strings.Split(strings.TrimRight(body, "\n"), "\n")
++		Expect(lines).To(HaveLen(3))
++
++		var last map[string]any
++		for index, line := range lines {
++			var decoded map[string]any
++			Expect(json.Unmarshal([]byte(line), &decoded)).To(Succeed(), "line %d must be JSON", index)
++			last = decoded
++		}
++		Expect(last).To(HaveKeyWithValue("done", true))
++		Expect(last).To(HaveKeyWithValue("done_reason", "stop"))
++		Expect(last).To(HaveKeyWithValue("prompt_eval_count", float64(4)))
++
++		var first map[string]any
++		Expect(json.Unmarshal([]byte(lines[0]), &first)).To(Succeed())
++		Expect(first).To(HaveKeyWithValue("response", "O"))
++		Expect(first).To(HaveKeyWithValue("done", false))
++	})
++
++	It("writes an error chunk that does not claim success", func() {
++		c, recorder := newRecorderContext()
++
++		Expect(writeOllamaGenerateStreamError(c, "qwen3.6:27b", "model inference failed")).To(BeTrue())
++
++		var decoded map[string]any
++		Expect(json.Unmarshal([]byte(strings.TrimSpace(recorder.Body.String())), &decoded)).To(Succeed())
++		Expect(decoded).To(HaveKeyWithValue("done", true))
++		Expect(decoded).To(HaveKeyWithValue("done_reason", "error"))
++		Expect(decoded).To(HaveKeyWithValue("error", "model inference failed"))
++	})
++})
++
++var _ = Describe("Ollama native generate modality preflight", func() {
++	It("returns 400 when a model without vision support is sent an image", func() {
++		c, recorder := newRecorderContext()
++		c.Set(middleware.CONTEXT_LOCALS_KEY_LOCALAI_REQUEST, &schema.OllamaGenerateRequest{
++			Model:  "gpt-oss:20b",
++			Prompt: "what is this",
++			Stream: new(bool),
++			Images: []string{"AQI="},
++		})
++		c.Set(middleware.CONTEXT_LOCALS_KEY_MODEL_CONFIG, &config.ModelConfig{})
++
++		// The preflight runs before any backend work, so nil loaders prove the
++		// request never reaches inference.
++		Expect(GenerateEndpoint(nil, nil, nil, nil)(c)).To(Succeed())
++		Expect(recorder.Code).To(Equal(http.StatusBadRequest))
++
++		var decoded map[string]any
++		Expect(json.Unmarshal(recorder.Body.Bytes(), &decoded)).To(Succeed())
++		Expect(decoded["error"]).To(ContainSubstring("unsupported modality"))
++	})
++})
 diff --git a/core/http/endpoints/ollama/helpers.go b/core/http/endpoints/ollama/helpers.go
 index 3eece8e..dbd3df7 100644
 --- a/core/http/endpoints/ollama/helpers.go
@@ -2877,7 +3534,7 @@ index 6e8d976..de39364 100644
  	// Model management endpoints (no model-specific middleware needed)
  	app.GET("/api/tags", ollama.ListModelsEndpoint(application.ModelConfigLoader(), application.ModelLoader()))
 diff --git a/core/schema/ollama.go b/core/schema/ollama.go
-index 8ea414d..aaa3bb9 100644
+index 8ea414d..6658268 100644
 --- a/core/schema/ollama.go
 +++ b/core/schema/ollama.go
 @@ -93,12 +93,42 @@ func jsonNumberToIntPtr(n *json.Number) (*int, error) {
@@ -2949,7 +3606,36 @@ index 8ea414d..aaa3bb9 100644
  }
  
  // OllamaGenerateRequest represents a request to the Ollama Generate API
-@@ -206,6 +247,33 @@ type OllamaEmbedRequest struct {
+@@ -155,6 +196,14 @@ type OllamaGenerateRequest struct {
+ 	Raw     bool           `json:"raw,omitempty"`
+ 	Format  any            `json:"format,omitempty"`
+ 	Options *OllamaOptions `json:"options,omitempty"`
++
++	// Images carries raw base64 image payloads for a multimodal prompt, the
++	// /api/generate counterpart of OllamaMessage.Images.
++	Images []string `json:"images,omitempty"`
++
++	// Think is the per-request reasoning toggle, tri-state exactly as on
++	// OllamaChatRequest: absent leaves the model configuration's default.
++	Think *bool `json:"think,omitempty"`
+ 	// Context from a previous generate call for continuation
+ 	Context []int `json:"context,omitempty"`
+ 
+@@ -193,6 +242,13 @@ type OllamaGenerateResponse struct {
+ 	PromptEvalDuration int64     `json:"prompt_eval_duration,omitempty"`
+ 	EvalCount          int       `json:"eval_count,omitempty"`
+ 	EvalDuration       int64     `json:"eval_duration,omitempty"`
++
++	// Thinking carries reasoning content, matching Ollama's response field.
++	Thinking string `json:"thinking,omitempty"`
++
++	// Error reports a mid-stream failure, for the same reason the chat
++	// response carries one: the stream has already committed to 200.
++	Error string `json:"error,omitempty"`
+ }
+ 
+ // OllamaEmbedRequest represents a request to the Ollama Embed API.
+@@ -206,6 +262,33 @@ type OllamaEmbedRequest struct {
  	Options *OllamaOptions `json:"options,omitempty"`
  }
  
@@ -2983,7 +3669,7 @@ index 8ea414d..aaa3bb9 100644
  // ModelName implements the LocalAIRequest interface
  func (r *OllamaEmbedRequest) ModelName(s *string) string {
  	if s != nil {
-@@ -253,6 +321,11 @@ type OllamaEmbedResponse struct {
+@@ -253,6 +336,11 @@ type OllamaEmbedResponse struct {
  	PromptEvalCount int         `json:"prompt_eval_count,omitempty"`
  }
  
