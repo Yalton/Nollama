@@ -316,6 +316,71 @@ assert_openai_tool_call() {
   ' "$body" >/dev/null
 }
 
+write_native_tool_stream_payload() {
+  local model=$1 output=$2
+  jq -n --arg model "$model" '
+    {model:$model, stream:true, think:false,
+     messages:[{role:"user",content:"Call get_weather for Madison, Wisconsin. Do not answer directly."}],
+     tools:[{type:"function",function:{name:"get_weather",description:"Get the current weather for a city.",parameters:{type:"object",properties:{city:{type:"string"}},required:["city"],additionalProperties:false}}}],
+     options:{temperature:0}}
+  ' > "$output"
+}
+
+write_openai_tool_stream_payload() {
+  local model=$1 output=$2
+  jq -n --arg model "$model" '
+    {model:$model, stream:true, temperature:0,
+     messages:[{role:"user",content:"Call get_weather for Madison, Wisconsin. Do not answer directly."}],
+     tools:[{type:"function",function:{name:"get_weather",description:"Get the current weather for a city.",parameters:{type:"object",properties:{city:{type:"string"}},required:["city"],additionalProperties:false}}}]}
+  ' > "$output"
+}
+
+# A model that narrates a call in prose emits this markup as content. Treat any
+# occurrence anywhere in a response as a failure: a structured tool call is the
+# only acceptable form, and text that merely looks like one is the exact
+# failure these gates exist to catch.
+assert_no_tool_markup() {
+  local body=$1
+  ! grep -Eq '<function=|<tool_call>|<\|python_tag\|>|functions\.[a-z_]+\(' "$body"
+}
+
+# The native stream must carry the call as a structured message.tool_calls
+# entry in some chunk, in NDJSON, with no SSE framing anywhere.
+assert_native_stream_tool_call() {
+  local body=$1
+  [[ -s $body ]] || return 1
+  grep -q '^data:' "$body" && return 1
+  jq -e . "$body" >/dev/null 2>&1 || return 1
+  tail -n 1 "$body" | jq -e '.done == true' >/dev/null || return 1
+  assert_no_tool_markup "$body" || return 1
+  jq -s -e '
+    def argument_object:
+      if type == "object" then . elif type == "string" then fromjson? else empty end;
+    ([.[] | .message.tool_calls // empty | .[]]) as $calls |
+    ($calls | length > 0) and
+    ($calls[0] as $call |
+      (($call.function.name // $call.name) == "get_weather") and
+      (($call.function.arguments // $call.arguments | argument_object) as $args |
+        ($args | type == "object" and (.city | type == "string"))))
+  ' "$body" >/dev/null
+}
+
+# The OpenAI stream carries the call as tool_call deltas that must reassemble
+# into one named call with JSON arguments.
+assert_openai_stream_tool_call() {
+  local body=$1
+  [[ -s $body ]] || return 1
+  grep -Eq '^data: \[DONE\][[:space:]]*$' "$body" || return 1
+  assert_no_tool_markup "$body" || return 1
+  sed -n 's/^data: //p' "$body" | grep -v '^\[DONE\][[:space:]]*$' | jq -s -e '
+    ([.[] | .choices[0].delta.tool_calls // empty | .[]]) as $deltas |
+    ($deltas | length > 0) and
+    (([$deltas[] | .function.name // "" | select(length > 0)] | first) == "get_weather") and
+    (([$deltas[] | .function.arguments // ""] | join("") | fromjson?) as $args |
+      ($args | type == "object" and (.city | type == "string")))
+  ' >/dev/null
+}
+
 write_native_tool_followup() {
   local model=$1 first_response=$2 output=$3
   jq -n --arg model "$model" --slurpfile first "$first_response" '
@@ -341,7 +406,10 @@ write_openai_tool_followup() {
   ' > "$output"
 }
 
-structured_schema='{"type":"object","properties":{"answer":{"type":"string"},"count":{"type":"integer"}},"required":["answer","count"],"additionalProperties":false}'
+# The schema pins both values with enum/const. A permissive schema is not a
+# constraint test: a model that merely follows the prompt produces the same
+# object, so a pass would not distinguish grammar enforcement from compliance.
+structured_schema='{"type":"object","properties":{"answer":{"type":"string","enum":["OK"]},"count":{"type":"integer","const":42}},"required":["answer","count"],"additionalProperties":false}'
 
 assert_structured_content() {
   local filter=$1 body=$2
@@ -387,8 +455,8 @@ image_data_uri() {
 }
 
 write_native_vision_payload() {
-  local image=$1 prompt=$2 output=$3
-  jq -n --arg model 'qwen3.6:27b' --arg prompt "$prompt" --arg image "$(image_data_uri "$image" | sed 's#^data:image/png;base64,##')" '
+  local model=$1 image=$2 prompt=$3 output=$4
+  jq -n --arg model "$model" --arg prompt "$prompt" --arg image "$(image_data_uri "$image" | sed 's#^data:image/png;base64,##')" '
     {model:$model,stream:false,think:false,options:{temperature:0},messages:[{role:"user",content:$prompt,images:[$image]}]}
   ' > "$output"
 }
@@ -542,7 +610,7 @@ gate_show_and_aliases() {
 }
 
 gate_tools() {
-  local model protocol attempt payload first followup
+  local model protocol attempt payload first followup stream_payload stream_body
   for model in 'qwen3.6:27b' 'gpt-oss:20b'; do
     for protocol in native openai; do
       for attempt in 1 2 3 4 5; do
@@ -577,6 +645,32 @@ gate_tools() {
           fi
         fi
       done
+
+      # Streaming is a separate contract from the non-streaming call: the
+      # native path defers tool calls until the engine has parsed them, and the
+      # OpenAI path splits one call across deltas. A non-streaming pass says
+      # nothing about either.
+      for attempt in 1 2 3; do
+        stream_payload="$tmp_root/tools-stream-$protocol-${model//:/-}-$attempt.json"
+        stream_body="$tmp_root/tools-stream-$protocol-${model//:/-}-$attempt-body.txt"
+        if [[ $protocol == native ]]; then
+          write_native_tool_stream_payload "$model" "$stream_payload"
+          if request_expect_2xx POST /api/chat "$stream_payload" "$stream_body" \
+            && assert_native_stream_tool_call "$stream_body"; then
+            record_body_result tools "$model" /api/chat "$attempt-stream" PASS "$stream_body" - - - -
+          else
+            record_body_result tools "$model" /api/chat "$attempt-stream" BLOCKED "$stream_body" - - - "$(error_class "$stream_body")"
+          fi
+        else
+          write_openai_tool_stream_payload "$model" "$stream_payload"
+          if request_expect_2xx POST /v1/chat/completions "$stream_payload" "$stream_body" \
+            && assert_openai_stream_tool_call "$stream_body"; then
+            record_body_result tools "$model" /v1/chat/completions "$attempt-stream" PASS "$stream_body" - - - -
+          else
+            record_body_result tools "$model" /v1/chat/completions "$attempt-stream" BLOCKED "$stream_body" - - - "$(error_class "$stream_body")"
+          fi
+        fi
+      done
     done
   done
 }
@@ -596,7 +690,9 @@ gate_structured_output() {
             route=/v1/chat/completions
             write_openai_structured_payload "$model" "$format" "$payload"
           fi
-          if request_expect_2xx POST "$route" "$payload" "$response" && assert_structured_content "$protocol" "$response"; then
+          if request_expect_2xx POST "$route" "$payload" "$response" \
+            && assert_no_tool_markup "$response" \
+            && assert_structured_content "$protocol" "$response"; then
             record_body_result "structured_$format" "$model" "$route" "$attempt" PASS "$response" - - - -
           else
             record_body_result "structured_$format" "$model" "$route" "$attempt" BLOCKED "$response" - - - "$(error_class "$response")"
@@ -615,7 +711,7 @@ gate_vision() {
       payload="$tmp_root/vision-$protocol-$image.json"
       response="$tmp_root/vision-$protocol-$image-response.json"
       if [[ $protocol == native ]]; then
-        write_native_vision_payload "$fixtures_dir/$image.png" "$prompt" "$payload"
+        write_native_vision_payload 'qwen3.6:27b' "$fixtures_dir/$image.png" "$prompt" "$payload"
         if request_expect_2xx POST /api/chat "$payload" "$response" && assert_normal_native_completion "$response" && assert_vision_answer "$response" native "$expected"; then
           record_body_result vision 'qwen3.6:27b' /api/chat "$image" PASS "$response" - - - -
         else
@@ -636,13 +732,25 @@ ocr-alpha-42|alpha_42|Read the visible text exactly.
 spatial-red-left|red_left|Which color is on the left?
 FIXTURES
 
-  payload="$tmp_root/vision-gpt-oss.json"
-  response="$tmp_root/vision-gpt-oss-response.json"
+  # A text-only model sent an image is the client's mistake on either
+  # protocol. Both must classify it the same way and answer 4xx; surfacing it
+  # as a backend 5xx is the failure the shared modality preflight removes.
+  payload="$tmp_root/vision-negative-openai.json"
+  response="$tmp_root/vision-negative-openai-response.json"
   write_openai_vision_payload 'gpt-oss:20b' "$fixtures_dir/color-red.png" 'Identify the dominant color.' "$payload"
   if request_expect_4xx POST /v1/chat/completions "$payload" "$response" && [[ $(error_class "$response") == unsupported_modality ]]; then
     record_body_result vision_negative 'gpt-oss:20b' /v1/chat/completions 1 PASS "$response" - - - unsupported_modality
   else
     record_body_result vision_negative 'gpt-oss:20b' /v1/chat/completions 1 BLOCKED "$response" - - - "$(error_class "$response")"
+  fi
+
+  payload="$tmp_root/vision-negative-native.json"
+  response="$tmp_root/vision-negative-native-response.json"
+  write_native_vision_payload 'gpt-oss:20b' "$fixtures_dir/color-red.png" 'Identify the dominant color.' "$payload"
+  if request_expect_4xx POST /api/chat "$payload" "$response" && [[ $(error_class "$response") == unsupported_modality ]]; then
+    record_body_result vision_negative 'gpt-oss:20b' /api/chat 1 PASS "$response" - - - unsupported_modality
+  else
+    record_body_result vision_negative 'gpt-oss:20b' /api/chat 1 BLOCKED "$response" - - - "$(error_class "$response")"
   fi
 }
 
@@ -779,6 +887,63 @@ run_helper_regression_checks() {
   local context_label='self-test-context' active_stream="$tmp_root/self-test-active.ndjson"
   local context_results="$tmp_root/self-test-context-results.tsv" context_output="$tmp_root/self-test-context-output.txt"
   local completed_stream="$tmp_root/self-test-completed.ndjson" active_pid completed_pid
+
+  local markup_body="$tmp_root/self-test-markup.json" clean_body="$tmp_root/self-test-clean.json"
+  local native_stream="$tmp_root/self-test-native-stream.ndjson"
+  local native_stream_prose="$tmp_root/self-test-native-stream-prose.ndjson"
+  local native_stream_sse="$tmp_root/self-test-native-stream-sse.txt"
+  local openai_stream="$tmp_root/self-test-openai-stream.sse"
+  local openai_stream_truncated="$tmp_root/self-test-openai-stream-truncated.sse"
+
+  # The schema must pin both values, or a model that simply follows the prompt
+  # passes a test that was meant to prove grammar enforcement.
+  printf '%s' "$structured_schema" | jq -e '
+    .properties.answer.enum == ["OK"] and .properties.count.const == 42
+  ' >/dev/null || return 1
+
+  printf '%s\n' '{"message":{"content":"<function=get_weather>{\"city\":\"Madison\"}"}}' > "$markup_body"
+  if assert_no_tool_markup "$markup_body"; then
+    return 1
+  fi
+  printf '%s\n' '{"message":{"content":"It is clear in Madison."}}' > "$clean_body"
+  assert_no_tool_markup "$clean_body" || return 1
+
+  printf '%s\n' \
+    '{"model":"m","message":{"role":"assistant","content":""},"done":false}' \
+    '{"model":"m","message":{"role":"assistant","tool_calls":[{"function":{"name":"get_weather","arguments":{"city":"Madison"}}}]},"done":false}' \
+    '{"model":"m","message":{"role":"assistant","content":""},"done":true,"done_reason":"stop"}' > "$native_stream"
+  assert_native_stream_tool_call "$native_stream" || return 1
+
+  # Prose that describes a call is the failure mode this gate exists to catch.
+  printf '%s\n' \
+    '{"model":"m","message":{"role":"assistant","content":"<function=get_weather>{\"city\":\"Madison\"}"},"done":false}' \
+    '{"model":"m","message":{"role":"assistant","content":""},"done":true,"done_reason":"stop"}' > "$native_stream_prose"
+  if assert_native_stream_tool_call "$native_stream_prose"; then
+    return 1
+  fi
+
+  # SSE framing on the native route is a protocol failure even if the call
+  # itself is structured.
+  printf '%s\n' \
+    'data: {"message":{"tool_calls":[{"function":{"name":"get_weather","arguments":{"city":"Madison"}}}]},"done":false}' \
+    'data: {"done":true}' > "$native_stream_sse"
+  if assert_native_stream_tool_call "$native_stream_sse"; then
+    return 1
+  fi
+
+  printf '%s\n' \
+    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"get_weather","arguments":"{\"city\":"}}]}}]}' \
+    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Madison\"}"}}]}}]}' \
+    'data: [DONE]' > "$openai_stream"
+  assert_openai_stream_tool_call "$openai_stream" || return 1
+
+  # A stream that never terminates has not proven the call completed.
+  printf '%s\n' \
+    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"get_weather","arguments":"{\"city\":\"Madison\"}"}}]}}]}' \
+    > "$openai_stream_truncated"
+  if assert_openai_stream_tool_call "$openai_stream_truncated"; then
+    return 1
+  fi
 
   write_native_structured_payload 'self-test-model' json "$native_payload"
   jq -e '.format == "json" and .messages[0].content == "Return exactly {\"answer\":\"OK\",\"count\":42}."' "$native_payload" >/dev/null || return 1
