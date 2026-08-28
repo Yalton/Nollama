@@ -2054,11 +2054,246 @@ index 3eece8e..dbd3df7 100644
 -	return result
 -}
 \ No newline at end of file
+diff --git a/core/http/endpoints/ollama/metadata.go b/core/http/endpoints/ollama/metadata.go
+new file mode 100644
+index 0000000..1a98adb
+--- /dev/null
++++ b/core/http/endpoints/ollama/metadata.go
+@@ -0,0 +1,81 @@
++package ollama
++
++import (
++	"crypto/sha256"
++	"fmt"
++	"os"
++	"path/filepath"
++	"strings"
++	"time"
++)
++
++const (
++	// ollamaVersionEnvVar lets an operator report the Ollama API version their
++	// client fleet expects.
++	ollamaVersionEnvVar = "LOCALAI_OLLAMA_VERSION"
++
++	// defaultOllamaCompatVersion is what /api/version reports when the
++	// operator sets no override.
++	//
++	// Clients feature-gate on this value, so reporting a very old version
++	// makes them hide capabilities this server does implement — thinking,
++	// tool calls and structured output among them. The default therefore
++	// names a version whose chat surface matches what is actually served.
++	//
++	// It is deliberately an operator-visible knob rather than a fixed
++	// constant: the version a client trusts also implies model management
++	// this server answers with a structured "not implemented", and only the
++	// operator knows which trade-off their clients need.
++	defaultOllamaCompatVersion = "0.32.12"
++)
++
++// ollamaCompatVersion resolves the version reported by /api/version.
++func ollamaCompatVersion() string {
++	if override := strings.TrimSpace(os.Getenv(ollamaVersionEnvVar)); override != "" {
++		return override
++	}
++	return defaultOllamaCompatVersion
++}
++
++// ModelFileIdentity describes a model as a client sees it in /api/tags and
++// /api/ps: how big it is, when it last changed, and an identity digest.
++type ModelFileIdentity struct {
++	Size       int64
++	ModifiedAt time.Time
++	Digest     string
++}
++
++// modelFileIdentity reads the on-disk identity of a model's weights.
++//
++// The digest is derived from the model name plus the file's size and
++// modification time, not from hashing its contents. Clients use the digest to
++// notice that a model changed, and hashing a multi-gigabyte GGUF on every
++// /api/tags call would make model listing unusable. Deriving it from the file
++// identity keeps that use case working: it is stable while the file is
++// untouched and changes as soon as the file does. The previous digest hashed
++// only the model name, so it never changed at all.
++//
++// A model whose file cannot be stat'd — a remote backend, or a config naming
++// no local weights — degrades to a name-derived digest and a zero size rather
++// than failing the listing.
++func modelFileIdentity(modelPath, modelFile, name string) ModelFileIdentity {
++	identity := ModelFileIdentity{
++		ModifiedAt: time.Now().UTC(),
++		Digest:     fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(name))),
++	}
++
++	if modelFile == "" || modelPath == "" {
++		return identity
++	}
++
++	info, err := os.Stat(filepath.Join(modelPath, modelFile))
++	if err != nil || info.IsDir() {
++		return identity
++	}
++
++	identity.Size = info.Size()
++	identity.ModifiedAt = info.ModTime().UTC()
++	identity.Digest = fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(fmt.Sprintf(
++		"%s\x00%d\x00%d", name, info.Size(), info.ModTime().UTC().UnixNano()))))
++	return identity
++}
+diff --git a/core/http/endpoints/ollama/metadata_test.go b/core/http/endpoints/ollama/metadata_test.go
+new file mode 100644
+index 0000000..a62deb9
+--- /dev/null
++++ b/core/http/endpoints/ollama/metadata_test.go
+@@ -0,0 +1,105 @@
++package ollama
++
++import (
++	"os"
++	"path/filepath"
++	"time"
++
++	. "github.com/onsi/ginkgo/v2"
++	. "github.com/onsi/gomega"
++)
++
++// /api/tags and /api/ps reported size 0, a digest derived from the model name
++// alone, and modified_at set to "now" on every call. A client could not show a
++// model size, could not tell that a model file had changed, and saw every
++// model as perpetually just-modified. These specs pin the real values.
++var _ = Describe("Ollama model file metadata", func() {
++	var modelPath string
++
++	BeforeEach(func() {
++		var err error
++		modelPath, err = os.MkdirTemp("", "ollama-metadata-*")
++		Expect(err).NotTo(HaveOccurred())
++	})
++
++	AfterEach(func() {
++		_ = os.RemoveAll(modelPath)
++	})
++
++	writeModel := func(name string, contents []byte) string {
++		path := filepath.Join(modelPath, name)
++		Expect(os.WriteFile(path, contents, 0o644)).To(Succeed())
++		return path
++	}
++
++	It("reports the real file size and modification time", func() {
++		path := writeModel("model.gguf", make([]byte, 4096))
++		stamp := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
++		Expect(os.Chtimes(path, stamp, stamp)).To(Succeed())
++
++		identity := modelFileIdentity(modelPath, "model.gguf", "qwen3.6:27b")
++		Expect(identity.Size).To(Equal(int64(4096)))
++		Expect(identity.ModifiedAt.UTC()).To(BeTemporally("==", stamp))
++		Expect(identity.Digest).To(MatchRegexp(`^sha256:[0-9a-f]{64}$`))
++	})
++
++	It("keeps the digest stable while the file is unchanged", func() {
++		writeModel("model.gguf", make([]byte, 4096))
++
++		first := modelFileIdentity(modelPath, "model.gguf", "qwen3.6:27b")
++		second := modelFileIdentity(modelPath, "model.gguf", "qwen3.6:27b")
++		Expect(second.Digest).To(Equal(first.Digest))
++	})
++
++	It("changes the digest when the file changes", func() {
++		path := writeModel("model.gguf", make([]byte, 4096))
++		before := modelFileIdentity(modelPath, "model.gguf", "qwen3.6:27b")
++
++		Expect(os.WriteFile(path, make([]byte, 8192), 0o644)).To(Succeed())
++		after := modelFileIdentity(modelPath, "model.gguf", "qwen3.6:27b")
++
++		Expect(after.Digest).NotTo(Equal(before.Digest),
++			"a client uses the digest to notice the model changed")
++		Expect(after.Size).To(Equal(int64(8192)))
++	})
++
++	It("gives different models different digests", func() {
++		writeModel("a.gguf", make([]byte, 4096))
++		writeModel("b.gguf", make([]byte, 4096))
++
++		Expect(modelFileIdentity(modelPath, "a.gguf", "a:latest").Digest).
++			NotTo(Equal(modelFileIdentity(modelPath, "b.gguf", "b:latest").Digest))
++	})
++
++	It("degrades to a name-derived identity when the file cannot be stat'd", func() {
++		identity := modelFileIdentity(modelPath, "missing.gguf", "qwen3.6:27b")
++		Expect(identity.Size).To(BeZero())
++		Expect(identity.Digest).To(MatchRegexp(`^sha256:[0-9a-f]{64}$`))
++		Expect(identity.ModifiedAt.IsZero()).To(BeFalse())
++	})
++
++	It("degrades the same way when the model config names no file", func() {
++		identity := modelFileIdentity(modelPath, "", "qwen3.6:27b")
++		Expect(identity.Size).To(BeZero())
++		Expect(identity.Digest).To(MatchRegexp(`^sha256:[0-9a-f]{64}$`))
++	})
++})
++
++var _ = Describe("Ollama reported version", func() {
++	It("reports the compiled default when the override is unset", func() {
++		Expect(os.Unsetenv(ollamaVersionEnvVar)).To(Succeed())
++		Expect(ollamaCompatVersion()).To(Equal(defaultOllamaCompatVersion))
++	})
++
++	It("honors the override so an operator can match their client fleet", func() {
++		Expect(os.Setenv(ollamaVersionEnvVar, "0.11.4")).To(Succeed())
++		defer func() { _ = os.Unsetenv(ollamaVersionEnvVar) }()
++		Expect(ollamaCompatVersion()).To(Equal("0.11.4"))
++	})
++
++	It("ignores a blank override rather than reporting an empty version", func() {
++		Expect(os.Setenv(ollamaVersionEnvVar, "   ")).To(Succeed())
++		defer func() { _ = os.Unsetenv(ollamaVersionEnvVar) }()
++		Expect(ollamaCompatVersion()).To(Equal(defaultOllamaCompatVersion))
++	})
++})
 diff --git a/core/http/endpoints/ollama/models.go b/core/http/endpoints/ollama/models.go
-index 60e58b9..70dd48e 100644
+index 60e58b9..c7ad685 100644
 --- a/core/http/endpoints/ollama/models.go
 +++ b/core/http/endpoints/ollama/models.go
-@@ -65,10 +65,7 @@ func ShowModelEndpoint(bcl *config.ModelConfigLoader) echo.HandlerFunc {
+@@ -1,7 +1,6 @@
+ package ollama
+ 
+ import (
+-	"crypto/sha256"
+ 	"fmt"
+ 	"strings"
+ 	"time"
+@@ -13,8 +12,6 @@ import (
+ 	"github.com/mudler/LocalAI/pkg/model"
+ )
+ 
+-const ollamaCompatVersion = "0.9.0"
+-
+ // ListModelsEndpoint handles Ollama-compatible GET /api/tags
+ func ListModelsEndpoint(bcl *config.ModelConfigLoader, ml *model.ModelLoader) echo.HandlerFunc {
+ 	return func(c echo.Context) error {
+@@ -30,15 +27,15 @@ func ListModelsEndpoint(bcl *config.ModelConfigLoader, ml *model.ModelLoader) ec
+ 				ollamaName += ":latest"
+ 			}
+ 
+-			digest := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(name)))
++			identity := modelFileIdentity(ml.ModelPath, modelFileName(bcl, name), name)
+ 
+ 			details, caps := modelMetaFromConfig(bcl, name)
+ 			entry := schema.OllamaModelEntry{
+ 				Name:         ollamaName,
+ 				Model:        ollamaName,
+-				ModifiedAt:   time.Now().UTC(),
+-				Size:         0,
+-				Digest:       digest,
++				ModifiedAt:   identity.ModifiedAt,
++				Size:         identity.Size,
++				Digest:       identity.Digest,
+ 				Details:      details,
+ 				Capabilities: caps,
+ 			}
+@@ -65,10 +62,7 @@ func ShowModelEndpoint(bcl *config.ModelConfigLoader) echo.HandlerFunc {
  			return ollamaError(c, 400, "name is required")
  		}
  
@@ -2070,9 +2305,56 @@ index 60e58b9..70dd48e 100644
  		if !exists {
  			return ollamaError(c, 404, fmt.Sprintf("model '%s' not found", name))
  		}
-@@ -135,14 +132,28 @@ func HeartbeatEndpoint() echo.HandlerFunc {
+@@ -99,15 +93,22 @@ func ListRunningEndpoint(bcl *config.ModelConfigLoader, ml *model.ModelLoader) e
+ 				ollamaName += ":latest"
+ 			}
+ 
++			identity := modelFileIdentity(ml.ModelPath, modelFileName(bcl, name), name)
++
++			// A loaded model's weights are resident, so its on-disk size is
++			// the closest honest figure for both fields. Reporting zero told
++			// clients nothing was resident at all. This does not account for
++			// KV cache, and it attributes the whole model to VRAM, which
++			// holds for the GPU-backed configuration this serves.
+ 			details, caps := modelMetaFromConfig(bcl, name)
+ 			entry := schema.OllamaPsEntry{
+ 				Name:         ollamaName,
+ 				Model:        ollamaName,
+-				Size:         0,
+-				Digest:       fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(name))),
++				Size:         identity.Size,
++				Digest:       identity.Digest,
+ 				Details:      details,
+ 				ExpiresAt:    time.Now().Add(24 * time.Hour).UTC(),
+-				SizeVRAM:     0,
++				SizeVRAM:     identity.Size,
+ 				Capabilities: caps,
+ 			}
+ 			models = append(models, entry)
+@@ -120,7 +121,7 @@ func ListRunningEndpoint(bcl *config.ModelConfigLoader, ml *model.ModelLoader) e
+ // VersionEndpoint handles Ollama-compatible GET /api/version
+ func VersionEndpoint() echo.HandlerFunc {
+ 	return func(c echo.Context) error {
+-		return c.JSON(200, schema.OllamaVersionResponse{Version: ollamaCompatVersion})
++		return c.JSON(200, schema.OllamaVersionResponse{Version: ollamaCompatVersion()})
+ 	}
+ }
+ 
+@@ -134,15 +135,40 @@ func HeartbeatEndpoint() echo.HandlerFunc {
+ // modelMetaFromConfig fetches the ModelConfig for `name` and derives both the
  // Ollama details block and capability list. Returns zero values when the model
  // is not configured.
++// modelFileName resolves the weights file a model config points at, so the
++// listing endpoints can report its real size and modification time. An empty
++// result means there is nothing local to stat.
++func modelFileName(bcl *config.ModelConfigLoader, name string) string {
++	cfg, exists := resolveModelConfig(bcl, name)
++	if !exists {
++		return ""
++	}
++	return cfg.Model
++}
++
  func modelMetaFromConfig(bcl *config.ModelConfigLoader, name string) (schema.OllamaModelDetails, []string) {
 -	configName := strings.Split(name, ":")[0]
 -	cfg, exists := bcl.GetModelConfig(configName)

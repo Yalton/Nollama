@@ -835,6 +835,86 @@ assert_generate_vision_answer() {
 # /api/generate had no gate coverage at all, which is why it kept the defect
 # /api/chat was fixed for: format was declared and never read, and there was no
 # image support. Every row here is a contract /api/chat already has to meet.
+# A client shows model sizes, notices a changed model by its digest, and sorts
+# by modification time. All three were unusable: size was hardcoded 0, the
+# digest hashed only the model name so it never changed, and modified_at was
+# "now" on every call.
+assert_tags_metadata() {
+  local body=$1
+  jq -e '
+    (.models | type == "array" and length > 0) and
+    (.models | all(
+      (.size | type == "number" and . > 0) and
+      (.digest | type == "string" and test("^sha256:[0-9a-f]{64}$")) and
+      (.modified_at | type == "string" and (fromdateiso8601? // 0) > 0)
+    ))
+  ' "$body" >/dev/null
+}
+
+# Two distinct models must not share a digest, or change detection is useless.
+assert_tags_digests_distinct() {
+  local body=$1
+  jq -e '
+    ([.models[].digest] | length) as $total |
+    ([.models[].digest] | unique | length) as $distinct |
+    $total == $distinct
+  ' "$body" >/dev/null
+}
+
+assert_ps_metadata() {
+  local body=$1
+  jq -e '
+    (.models | type == "array") and
+    (.models | all(
+      (.size | type == "number" and . > 0) and
+      (.size_vram | type == "number" and . > 0) and
+      (.digest | type == "string" and test("^sha256:[0-9a-f]{64}$"))
+    ))
+  ' "$body" >/dev/null
+}
+
+assert_version_shape() {
+  local body=$1
+  jq -e '(.version | type == "string" and test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))' "$body" >/dev/null
+}
+
+gate_metadata() {
+  local response="$tmp_root/metadata-tags.json"
+  if request_expect_2xx GET /api/tags '' "$response" && assert_tags_metadata "$response"; then
+    record_body_result metadata - /api/tags size_digest_mtime PASS "$response" - - - -
+  else
+    record_body_result metadata - /api/tags size_digest_mtime BLOCKED "$response" - - - "$(error_class "$response")"
+  fi
+
+  if assert_tags_digests_distinct "$response"; then
+    record_body_result metadata - /api/tags distinct_digests PASS "$response" - - - -
+  else
+    record_body_result metadata - /api/tags distinct_digests BLOCKED "$response" - - - contract_failure
+  fi
+
+  response="$tmp_root/metadata-version.json"
+  if request_expect_2xx GET /api/version '' "$response" && assert_version_shape "$response"; then
+    record_body_result metadata - /api/version shape PASS "$response" - - - -
+  else
+    record_body_result metadata - /api/version shape BLOCKED "$response" - - - "$(error_class "$response")"
+  fi
+
+  # /api/ps only carries rows once something is resident, so load a model
+  # first. Without this the assertion would vacuously pass on an empty list.
+  local warm_payload="$tmp_root/metadata-warm.json" warm_response="$tmp_root/metadata-warm-response.json"
+  write_generate_payload 'qwen3.6:27b' plain "$warm_payload"
+  request_expect_2xx POST /api/generate "$warm_payload" "$warm_response" || :
+
+  response="$tmp_root/metadata-ps.json"
+  if request_expect_2xx GET /api/ps '' "$response" \
+    && jq -e '.models | length > 0' "$response" >/dev/null \
+    && assert_ps_metadata "$response"; then
+    record_body_result metadata - /api/ps size_vram PASS "$response" - - - -
+  else
+    record_body_result metadata - /api/ps size_vram BLOCKED "$response" - - - "$(error_class "$response")"
+  fi
+}
+
 gate_generate() {
   local model mode payload response passed fixtures_dir="$tmp_root/vision-fixtures"
   for model in 'qwen3.6:27b' 'gpt-oss:20b'; do
@@ -1221,6 +1301,7 @@ gate_tools
 gate_structured_output
 gate_vision
 gate_generate
+gate_metadata
 gate_contexts
 gate_discovery_and_survival
 finish
