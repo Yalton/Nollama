@@ -112,12 +112,12 @@ jq -e '
       and .target == "/backends"
       and .read_only == true
     ))
-  and ($service.ports | any(
-      .host_ip == "127.0.0.1"
-      and .published == "11435"
-      and .target == 8080
+  and ($service.ports | (
+      length == 1
+      and .[0].host_ip == "127.0.0.1"
+      and .[0].published == "11435"
+      and .[0].target == 8080
     ))
-  and ($service.ports | all(.published != "11434"))
   and ($service.environment.LOCALAI_MAX_ACTIVE_BACKENDS == "1")
   and ($service.environment.LOCALAI_MAX_CONCURRENT_BACKEND_REQUESTS == "1")
 ' "$compose_config" >/dev/null
