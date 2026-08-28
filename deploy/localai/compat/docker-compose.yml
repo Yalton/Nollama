@@ -10,7 +10,7 @@ services:
       - /opt/localai/compat-models:/models:ro
       - /home/yalt/Documents/Docker/LocalAI/fresh-models:/fresh:ro
       - /opt/localai/models:/retained-models:ro
-      - /opt/localai/backends:/backends
+      - /opt/localai/backends:/backends:ro
       - /opt/localai/compat-data:/data
       - /opt/localai/compat-configuration:/configuration
     environment:

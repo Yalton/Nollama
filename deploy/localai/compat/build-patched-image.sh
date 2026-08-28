@@ -11,7 +11,7 @@ readonly DEFAULT_ENV_FILE="/tmp/localai-compat-image.env"
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 patch_file="${script_dir}/patches/localai-v4.9.0-ollama-compat.patch"
-env_file="${DEFAULT_ENV_FILE}"
+env_file="${IMAGE_ENV_FILE:-$DEFAULT_ENV_FILE}"
 
 usage() {
   printf 'Usage: %s [--env-file PATH]\n' "${0##*/}" >&2
