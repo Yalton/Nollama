@@ -272,3 +272,138 @@ models=10
 GPU 1 MiB
 /opt/ollama unchanged
 ~~~
+
+---
+
+# Addendum: drop-in metadata, keep_alive, and model management
+
+**Image:** `sha256:3d2cee5f089392a4d4afaa3c3d7e47413acc1863d2e361a1102f583010f4d54f`
+**Source commit:** unchanged, `f7ad3f70eb5d8a0ddf80e08557f0d7df28cf032e`
+**Harness run id:** `20260828T224913Z`
+
+Three gaps that stood between this service and an unnoticed substitution for
+Ollama, in the order they affect clients.
+
+## Metadata fidelity
+
+`/api/tags` and `/api/ps` described every model with `size: 0`, a digest that
+hashed only the model name, and `modified_at` set to the time of the call. A
+client could not display a size, could not sort by age, and could never detect
+that a model had changed, because the digest was constant for the life of the
+name.
+
+They now report the weights file's real size and modification time, with the
+digest derived from the file identity so it moves when the file does:
+
+~~~text
+{"name":"qwen3.6:27b-8k","size":19095766304,
+ "digest":"sha256:5e4b8577db99…","modified_at":"2026-08-27T19:39:13.461565721Z"}
+~~~
+
+The digest is deliberately not a content hash. Hashing a multi-gigabyte GGUF
+on every listing would make `/api/tags` unusable, and change detection is the
+use the digest actually serves.
+
+`/api/version` reported `0.9.0` regardless of what this server implements, so
+clients feature-gated away capabilities that are present. It is now an
+operator knob, `LOCALAI_OLLAMA_VERSION`, defaulting to `0.32.12` — the version
+of the production server being replaced, so the substitution is invisible to a
+client fleet that already works against it.
+
+## keep_alive
+
+`keep_alive` appeared in no request schema and was read by nothing, so a
+client asking the server to free the GPU was silently ignored.
+
+Zero is now honored exactly: the model is unloaded once the response is fully
+written, so freeing memory can never truncate what the client received. A
+positive window is honored as "keep resident" rather than as a per-request
+TTL, because this server has one idle policy for all models and cannot promise
+to drop a model at exactly the requested moment. That limit is deliberate and
+recorded here rather than papered over.
+
+## Model management
+
+`pull`, `push`, `create`, `copy`, `delete` and the blob routes were
+unregistered, so they answered 404. A client reads 404 as the wrong server and
+retries; it cannot distinguish a missing feature from a missing host.
+
+They now answer 501 in the Ollama error shape, stating that the route is
+understood and deliberately unavailable, so a client can disable the feature
+and keep using what works. `HEAD /api/blobs/:digest` reports absence, which is
+both true and the answer that stops an upload before it starts.
+
+This server does not download or mutate models over the API by design: models
+are provisioned by the operator.
+
+## Ledger
+
+| Gate | PASS | BLOCKED |
+| --- | ---: | ---: |
+| context | 0 | 12 |
+| discovery | 8 | 1 |
+| embeddings | 9 | 0 |
+| errors | 3 | 0 |
+| framing | 4 | 0 |
+| generate | 9 | 2 |
+| management | 7 | 0 |
+| metadata | 5 | 0 |
+| show | 6 | 0 |
+| structured_json | 10 | 10 |
+| structured_schema | 10 | 10 |
+| survival | 3 | 0 |
+| tools | 52 | 0 |
+| vision | 6 | 0 |
+| vision_negative | 3 | 0 |
+| **total** | **135** | **35** |
+
+`survival` is now complete: the `keep_alive: 0` row passes, having been
+blocked in every previous run.
+
+Every one of the 35 blocked rows is accounted for and none is unexplained:
+
+- 22 — `gpt-oss:20b` with any JSON grammar, the backend crash documented
+  above, on `/api/chat`, `/v1/chat/completions` and `/api/generate` alike;
+- 12 — context qualification, blocked by design pending request-correlated
+  evidence;
+- 1 — the root discovery endpoint, a known harness-shape issue.
+
+## A real bug the new gates caught
+
+The `keep_alive` gate failed on its first run even though eviction worked —
+the GPU returned to 1 MiB and the model was gone. `/api/tags` and `/api/ps`
+built their entry slice with `var`, so an empty result marshalled as
+`"models": null`. Ollama always sends an array, and a client iterating that
+field without a null check breaks against an idle server.
+
+That was an edge case before and is the common case now: `keep_alive: 0`
+unloads the model as soon as the response is written, so the very next
+`/api/ps` sees nothing loaded. Both endpoints now answer `{"models":[]}`.
+
+Three faults in the new gates were fixed alongside it: `request()` issued
+`DELETE` and `HEAD` probes as `POST`; the `modified_at` check used jq's
+`fromdateiso8601`, which rejects the fractional seconds the server correctly
+reports; and `/api/ps` gained the row asserting the list is an array.
+
+## Isolation
+
+~~~text
+LISTEN 0 4096 0.0.0.0:11434  0.0.0.0:*
+LISTEN 0 4096    [::]:11434     [::]:*
+
+localai-compat removed
+ollama-ollama-1 up=running restarts=0 image=ollama/ollama:0.32.12
+{"version":"0.32.12"} models=10
+GPU 1 MiB
+/opt/ollama unchanged
+~~~
+
+## What still separates this from a full drop-in
+
+- `gpt-oss:20b` cannot use JSON grammars at all — a backend blocker needing a
+  grammar/llama.cpp trace, not a compatibility-patch fix;
+- context qualification has no request-correlated evidence;
+- `/api/generate` does not implement the `context` continuation array,
+  `suffix`, or `template`;
+- model transfer and mutation are answered, not served;
+- a positive `keep_alive` window is retention, not a per-request TTL.
