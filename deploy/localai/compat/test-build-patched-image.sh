@@ -110,6 +110,7 @@ jq -e --arg image_tag "$IMAGE_TAG" '
   .services["localai-compat"] as $service
   | ($service.image == $image_tag)
   and ($service.pull_policy == "never")
+  and ($service.container_name == "localai-compat")
   and ($service.volumes | any(
       .source == "/opt/localai/backends"
       and .target == "/backends"
