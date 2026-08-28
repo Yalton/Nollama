@@ -878,6 +878,47 @@ assert_version_shape() {
   jq -e '(.version | type == "string" and test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))' "$body" >/dev/null
 }
 
+# A recognised-but-unavailable route must answer 501 with the Ollama error
+# shape. A 404 reads to a client as "wrong server" rather than "feature off".
+assert_not_implemented() {
+  local body=$1
+  [[ $HTTP_STATUS == 501 ]] || return 1
+  jq -e '(.error | type == "string" and (contains("not supported")))' "$body" >/dev/null
+}
+
+gate_management() {
+  local route method payload response
+  payload="$tmp_root/management-body.json"
+  printf '%s\n' '{"name":"qwen3.6:27b"}' > "$payload"
+
+  while IFS='|' read -r method route; do
+    [[ -n $route ]] || continue
+    response="$tmp_root/management-${route//\//-}.json"
+    request "$method" "$route" "$payload" "$response" || :
+    if assert_not_implemented "$response"; then
+      record_body_result management - "$route" "$method" PASS "$response" - - - -
+    else
+      record_body_result management - "$route" "$method" BLOCKED "$response" - - - "$(error_class "$response")"
+    fi
+  done <<'ROUTES'
+POST|/api/pull
+POST|/api/push
+POST|/api/create
+POST|/api/copy
+DELETE|/api/delete
+POST|/api/blobs/sha256:0000000000000000000000000000000000000000000000000000000000000000
+ROUTES
+
+  # HEAD on a blob must report absence, so a client never starts an upload.
+  response="$tmp_root/management-blob-head.json"
+  request HEAD /api/blobs/sha256:0000000000000000000000000000000000000000000000000000000000000000 '' "$response" || :
+  if [[ $HTTP_STATUS == 404 ]]; then
+    record_body_result management - /api/blobs head PASS "$response" - - - -
+  else
+    record_body_result management - /api/blobs head BLOCKED "$response" - - - "$(error_class "$response")"
+  fi
+}
+
 gate_metadata() {
   local response="$tmp_root/metadata-tags.json"
   if request_expect_2xx GET /api/tags '' "$response" && assert_tags_metadata "$response"; then
@@ -1302,6 +1343,7 @@ gate_structured_output
 gate_vision
 gate_generate
 gate_metadata
+gate_management
 gate_contexts
 gate_discovery_and_survival
 finish

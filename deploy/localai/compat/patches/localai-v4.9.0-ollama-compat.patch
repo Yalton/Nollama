@@ -1,5 +1,5 @@
 diff --git a/core/http/endpoints/ollama/chat.go b/core/http/endpoints/ollama/chat.go
-index bddbabf..30a7e03 100644
+index bddbabf..c38de26 100644
 --- a/core/http/endpoints/ollama/chat.go
 +++ b/core/http/endpoints/ollama/chat.go
 @@ -11,11 +11,16 @@ import (
@@ -20,7 +20,7 @@ index bddbabf..30a7e03 100644
  func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator *templates.Evaluator, appConfig *config.ApplicationConfig) echo.HandlerFunc {
  	return func(c echo.Context) error {
  		input, ok := c.Get(middleware.CONTEXT_LOCALS_KEY_LOCALAI_REQUEST).(*schema.OllamaChatRequest)
-@@ -31,123 +36,256 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
+@@ -31,123 +36,267 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
  		// Apply Ollama options to config
  		applyOllamaOptions(input.Options, cfg)
  
@@ -52,20 +52,31 @@ index bddbabf..30a7e03 100644
 -			if len(input.Options.Stop) > 0 {
 -				openAIReq.Stop = input.Options.Stop
 -			}
++		// Parsed before inference so an uninterpretable value is a client
++		// error rather than a surprise after the model has already run.
++		keepAlive, err := parseOllamaKeepAlive(input.KeepAlive)
++		if err != nil {
++			return ollamaError(c, 400, err.Error())
+ 		}
+ 
+-		predInput := evaluator.TemplateMessages(*openAIReq, openAIReq.Messages, cfg, nil, false)
 +		engine := &openaiEndpoint.ChatEngine{
 +			ModelConfigLoader: cl,
 +			ModelLoader:       ml,
 +			Evaluator:         evaluator,
 +			ApplicationConfig: appConfig,
- 		}
- 
--		predInput := evaluator.TemplateMessages(*openAIReq, openAIReq.Messages, cfg, nil, false)
++		}
++
 +		predInput, funcs, useFunctions, err := engine.Prepare(openAIReq, cfg)
 +		if err != nil {
 +			return ollamaChatError(c, err)
 +		}
  		xlog.Debug("Ollama Chat - Prompt (after templating)", "prompt_len", len(predInput))
  
++		// The unload runs after the response is fully written, so freeing the
++		// model can never truncate what the client receives.
++		defer applyOllamaKeepAlive(keepAlive, engine.ModelLoader, cfg.Name)
++
  		if input.IsStream() {
 -			return handleOllamaChatStream(c, input, cfg, ml, cl, appConfig, predInput, openAIReq)
 +			return handleOllamaChatStream(c, input, cfg, engine, predInput, openAIReq, funcs, useFunctions)
@@ -1380,7 +1391,7 @@ index 2d7428b..2358999 100644
 +	return allEmbeddings, promptEvalCount, nil
 +}
 diff --git a/core/http/endpoints/ollama/generate.go b/core/http/endpoints/ollama/generate.go
-index b098b97..d9fb2de 100644
+index b098b97..aac0777 100644
 --- a/core/http/endpoints/ollama/generate.go
 +++ b/core/http/endpoints/ollama/generate.go
 @@ -11,11 +11,15 @@ import (
@@ -1410,7 +1421,7 @@ index b098b97..d9fb2de 100644
  		if input.Prompt == "" {
  			resp := schema.OllamaGenerateResponse{
  				Model:      input.Model,
-@@ -47,133 +52,182 @@ func GenerateEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evalu
+@@ -47,133 +52,189 @@ func GenerateEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evalu
  
  		applyOllamaOptions(input.Options, cfg)
  
@@ -1441,11 +1452,9 @@ index b098b97..d9fb2de 100644
 -			Context:  input.Ctx,
 -			Cancel:   input.Cancel,
 +
-+		engine := &openaiEndpoint.ChatEngine{
-+			ModelConfigLoader: cl,
-+			ModelLoader:       ml,
-+			Evaluator:         evaluator,
-+			ApplicationConfig: appConfig,
++		keepAlive, err := parseOllamaKeepAlive(input.KeepAlive)
++		if err != nil {
++			return ollamaError(c, 400, err.Error())
  		}
  
 -		if input.Options != nil {
@@ -1459,6 +1468,13 @@ index b098b97..d9fb2de 100644
 -			if len(input.Options.Stop) > 0 {
 -				openAIReq.Stop = input.Options.Stop
 -			}
++		engine := &openaiEndpoint.ChatEngine{
++			ModelConfigLoader: cl,
++			ModelLoader:       ml,
++			Evaluator:         evaluator,
++			ApplicationConfig: appConfig,
++		}
++
 +		predInput, funcs, useFunctions, err := engine.Prepare(openAIReq, cfg)
 +		if err != nil {
 +			return ollamaChatError(c, err)
@@ -1477,6 +1493,8 @@ index b098b97..d9fb2de 100644
  		}
  		xlog.Debug("Ollama Generate - Prompt", "prompt_len", len(predInput), "raw", input.Raw)
  
++		defer applyOllamaKeepAlive(keepAlive, engine.ModelLoader, cfg.Name)
++
  		if input.IsStream() {
 -			return handleOllamaGenerateStream(c, input, cfg, ml, cl, appConfig, predInput, openAIReq)
 +			return handleOllamaGenerateStream(c, input, cfg, engine, predInput, openAIReq, funcs, useFunctions)
@@ -2054,6 +2072,295 @@ index 3eece8e..dbd3df7 100644
 -	return result
 -}
 \ No newline at end of file
+diff --git a/core/http/endpoints/ollama/keepalive.go b/core/http/endpoints/ollama/keepalive.go
+new file mode 100644
+index 0000000..af82dd2
+--- /dev/null
++++ b/core/http/endpoints/ollama/keepalive.go
+@@ -0,0 +1,97 @@
++package ollama
++
++import (
++	"encoding/json"
++	"fmt"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/mudler/LocalAI/pkg/model"
++	"github.com/mudler/xlog"
++)
++
++// keepAliveDirective is what a request's keep_alive asks the server to do with
++// the model once the response is finished.
++type keepAliveDirective int
++
++const (
++	// keepAliveUnspecified means the client said nothing, so the server's own
++	// idle policy governs.
++	keepAliveUnspecified keepAliveDirective = iota
++	// keepAliveUnloadNow means keep_alive was zero: free the model now.
++	keepAliveUnloadNow
++	// keepAliveRetain means keep the model resident. A negative value asks for
++	// this indefinitely; a positive one asks for a specific window.
++	keepAliveRetain
++)
++
++// requiresUnload reports whether the directive asks for immediate eviction.
++func (d keepAliveDirective) requiresUnload() bool {
++	return d == keepAliveUnloadNow
++}
++
++// parseOllamaKeepAlive interprets Ollama's keep_alive, which clients send as a
++// duration string ("5m"), a bare number of seconds (300), or zero to unload.
++//
++// A positive window is honored as "retain" rather than as a per-request TTL:
++// this server has one idle policy for all models, so it can keep a model
++// resident but cannot promise to drop it at exactly the requested moment.
++// Zero is honored exactly, because "free the GPU now" is the behaviour clients
++// actually depend on and the one that previously did nothing at all.
++func parseOllamaKeepAlive(value any) (keepAliveDirective, error) {
++	switch typed := value.(type) {
++	case nil:
++		return keepAliveUnspecified, nil
++	case int:
++		return keepAliveFromSeconds(float64(typed)), nil
++	case int64:
++		return keepAliveFromSeconds(float64(typed)), nil
++	case float64:
++		return keepAliveFromSeconds(typed), nil
++	case json.Number:
++		seconds, err := typed.Float64()
++		if err != nil {
++			return keepAliveUnspecified, fmt.Errorf("keep_alive: %w", err)
++		}
++		return keepAliveFromSeconds(seconds), nil
++	case string:
++		text := strings.TrimSpace(typed)
++		if text == "" {
++			return keepAliveUnspecified, nil
++		}
++		if seconds, err := strconv.ParseFloat(text, 64); err == nil {
++			return keepAliveFromSeconds(seconds), nil
++		}
++		duration, err := time.ParseDuration(text)
++		if err != nil {
++			return keepAliveUnspecified, fmt.Errorf(
++				"keep_alive: expected a duration such as \"5m\", seconds, or 0, got %q", text)
++		}
++		return keepAliveFromSeconds(duration.Seconds()), nil
++	default:
++		return keepAliveUnspecified, fmt.Errorf(
++			"keep_alive: expected a duration string or a number, got %T", value)
++	}
++}
++
++func keepAliveFromSeconds(seconds float64) keepAliveDirective {
++	if seconds == 0 {
++		return keepAliveUnloadNow
++	}
++	return keepAliveRetain
++}
++
++// applyOllamaKeepAlive evicts the model when the request asked for it. It runs
++// after the response is complete, so a failure to unload cannot affect what
++// the client already received; it is logged and otherwise ignored.
++func applyOllamaKeepAlive(directive keepAliveDirective, ml *model.ModelLoader, modelName string) {
++	if !directive.requiresUnload() || ml == nil || modelName == "" {
++		return
++	}
++	if err := ml.ShutdownModel(modelName); err != nil {
++		xlog.Error("Ollama keep_alive unload failed", "model", modelName, "error", err)
++		return
++	}
++	xlog.Debug("Ollama keep_alive unloaded model", "model", modelName)
++}
+diff --git a/core/http/endpoints/ollama/keepalive_test.go b/core/http/endpoints/ollama/keepalive_test.go
+new file mode 100644
+index 0000000..1b71b77
+--- /dev/null
++++ b/core/http/endpoints/ollama/keepalive_test.go
+@@ -0,0 +1,60 @@
++package ollama
++
++import (
++	. "github.com/onsi/ginkgo/v2"
++	. "github.com/onsi/gomega"
++)
++
++// keep_alive was accepted by every Ollama client and read by nothing here, so
++// "unload this model now" silently kept the GPU occupied. These specs pin the
++// parsing; the handlers act on the directive it returns.
++var _ = Describe("Ollama keep_alive", func() {
++	It("treats an absent value as unspecified", func() {
++		directive, err := parseOllamaKeepAlive(nil)
++		Expect(err).NotTo(HaveOccurred())
++		Expect(directive).To(Equal(keepAliveUnspecified))
++	})
++
++	It("treats zero as unload now, as a number or a duration string", func() {
++		for _, value := range []any{0, 0.0, "0", "0s", "0m"} {
++			directive, err := parseOllamaKeepAlive(value)
++			Expect(err).NotTo(HaveOccurred(), "value %v", value)
++			Expect(directive).To(Equal(keepAliveUnloadNow), "value %v", value)
++		}
++	})
++
++	It("treats a negative value as retain indefinitely", func() {
++		for _, value := range []any{-1, -1.0, "-1", "-1m"} {
++			directive, err := parseOllamaKeepAlive(value)
++			Expect(err).NotTo(HaveOccurred(), "value %v", value)
++			Expect(directive).To(Equal(keepAliveRetain), "value %v", value)
++		}
++	})
++
++	It("treats a positive value as retain", func() {
++		for _, value := range []any{300, 300.0, "5m", "30s", "1h"} {
++			directive, err := parseOllamaKeepAlive(value)
++			Expect(err).NotTo(HaveOccurred(), "value %v", value)
++			Expect(directive).To(Equal(keepAliveRetain), "value %v", value)
++		}
++	})
++
++	It("rejects a value it cannot interpret rather than guessing", func() {
++		for _, value := range []any{"soon", true, []any{1}} {
++			_, err := parseOllamaKeepAlive(value)
++			Expect(err).To(HaveOccurred(), "value %v", value)
++		}
++	})
++
++	It("accepts a bare number string as seconds", func() {
++		directive, err := parseOllamaKeepAlive("120")
++		Expect(err).NotTo(HaveOccurred())
++		Expect(directive).To(Equal(keepAliveRetain))
++	})
++
++	It("reports only the zero directive as requiring an unload", func() {
++		Expect(keepAliveUnloadNow.requiresUnload()).To(BeTrue())
++		Expect(keepAliveRetain.requiresUnload()).To(BeFalse())
++		Expect(keepAliveUnspecified.requiresUnload()).To(BeFalse())
++	})
++})
+diff --git a/core/http/endpoints/ollama/management.go b/core/http/endpoints/ollama/management.go
+new file mode 100644
+index 0000000..8c2d5f1
+--- /dev/null
++++ b/core/http/endpoints/ollama/management.go
+@@ -0,0 +1,54 @@
++package ollama
++
++import (
++	"fmt"
++	"net/http"
++
++	"github.com/labstack/echo/v4"
++)
++
++// Ollama's model-management surface is not served here: this is an inference
++// server whose models are provisioned by the operator, not pulled or mutated
++// over the API by a client.
++//
++// These routes exist anyway because an unregistered route answers 404, which
++// clients read as "wrong server" or retry against. A 501 with the Ollama error
++// shape says the endpoint is understood and deliberately unavailable, so a
++// client can disable the feature and carry on using the parts that do work.
++const (
++	managementUnavailableStatus = http.StatusNotImplemented
++
++	pullPushGuidance = "this server does not download or publish models over the API; " +
++		"models are provisioned by the operator"
++	mutationGuidance = "this server does not create, copy or delete models over the API; " +
++		"models are provisioned by the operator"
++	blobGuidance = "this server does not accept model blob uploads"
++)
++
++// PullPushGuidance explains why model transfer is unavailable.
++func PullPushGuidance() string { return pullPushGuidance }
++
++// MutationGuidance explains why model mutation is unavailable.
++func MutationGuidance() string { return mutationGuidance }
++
++// NotImplementedEndpoint answers a recognised Ollama management route with a
++// structured 501 explaining why it will not act.
++func NotImplementedEndpoint(route, guidance string) echo.HandlerFunc {
++	return func(c echo.Context) error {
++		return ollamaError(c, managementUnavailableStatus,
++			fmt.Sprintf("%s is not supported: %s", route, guidance))
++	}
++}
++
++// BlobEndpoint answers /api/blobs/:digest. A HEAD is a client asking whether a
++// blob already exists before uploading it; answering 404 there is both true
++// and the answer that stops an upload starting.
++func BlobEndpoint() echo.HandlerFunc {
++	return func(c echo.Context) error {
++		if c.Request().Method == http.MethodHead {
++			return c.NoContent(http.StatusNotFound)
++		}
++		return ollamaError(c, managementUnavailableStatus,
++			fmt.Sprintf("/api/blobs is not supported: %s", blobGuidance))
++	}
++}
+diff --git a/core/http/endpoints/ollama/management_test.go b/core/http/endpoints/ollama/management_test.go
+new file mode 100644
+index 0000000..89e2778
+--- /dev/null
++++ b/core/http/endpoints/ollama/management_test.go
+@@ -0,0 +1,54 @@
++package ollama
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++
++	"github.com/labstack/echo/v4"
++	. "github.com/onsi/ginkgo/v2"
++	. "github.com/onsi/gomega"
++)
++
++// An unregistered route answers 404, which a client reads as "wrong server".
++// These routes answer 501 in the Ollama error shape instead, so a client can
++// tell that the endpoint is understood and deliberately unavailable.
++var _ = Describe("Ollama model management routes", func() {
++	call := func(handler echo.HandlerFunc, method, target string) *httptest.ResponseRecorder {
++		e := echo.New()
++		recorder := httptest.NewRecorder()
++		request := httptest.NewRequest(method, target, strings.NewReader("{}"))
++		Expect(handler(e.NewContext(request, recorder))).To(Succeed())
++		return recorder
++	}
++
++	It("answers pull with a structured 501", func() {
++		recorder := call(NotImplementedEndpoint("/api/pull", pullPushGuidance), http.MethodPost, "/api/pull")
++		Expect(recorder.Code).To(Equal(http.StatusNotImplemented))
++
++		var decoded map[string]any
++		Expect(json.Unmarshal(recorder.Body.Bytes(), &decoded)).To(Succeed())
++		Expect(decoded["error"]).To(ContainSubstring("/api/pull is not supported"))
++	})
++
++	It("answers delete with a structured 501", func() {
++		recorder := call(NotImplementedEndpoint("/api/delete", mutationGuidance), http.MethodDelete, "/api/delete")
++		Expect(recorder.Code).To(Equal(http.StatusNotImplemented))
++		Expect(recorder.Body.String()).To(ContainSubstring("error"))
++	})
++
++	It("reports a blob as absent on HEAD so no upload is attempted", func() {
++		recorder := call(BlobEndpoint(), http.MethodHead, "/api/blobs/sha256:abc")
++		Expect(recorder.Code).To(Equal(http.StatusNotFound))
++	})
++
++	It("refuses a blob upload with a structured 501", func() {
++		recorder := call(BlobEndpoint(), http.MethodPost, "/api/blobs/sha256:abc")
++		Expect(recorder.Code).To(Equal(http.StatusNotImplemented))
++
++		var decoded map[string]any
++		Expect(json.Unmarshal(recorder.Body.Bytes(), &decoded)).To(Succeed())
++		Expect(decoded["error"]).To(ContainSubstring("/api/blobs is not supported"))
++	})
++})
 diff --git a/core/http/endpoints/ollama/metadata.go b/core/http/endpoints/ollama/metadata.go
 new file mode 100644
 index 0000000..1a98adb
@@ -3769,7 +4076,7 @@ index 839f406..4032628 100644
  
  		// Track whether ChatDeltas from the C++ autoparser contain
 diff --git a/core/http/routes/ollama.go b/core/http/routes/ollama.go
-index 6e8d976..de39364 100644
+index 6e8d976..0f99f8e 100644
 --- a/core/http/routes/ollama.go
 +++ b/core/http/routes/ollama.go
 @@ -59,13 +59,13 @@ func RegisterOllamaRoutes(app *echo.Echo,
@@ -3815,8 +4122,27 @@ index 6e8d976..de39364 100644
  
  	// Model management endpoints (no model-specific middleware needed)
  	app.GET("/api/tags", ollama.ListModelsEndpoint(application.ModelConfigLoader(), application.ModelLoader()))
+@@ -83,6 +98,18 @@ func RegisterOllamaRoutes(app *echo.Echo,
+ 	app.GET("/api/ps", ollama.ListRunningEndpoint(application.ModelConfigLoader(), application.ModelLoader()))
+ 	app.GET("/api/version", ollama.VersionEndpoint())
+ 	app.HEAD("/api/version", ollama.VersionEndpoint())
++
++	// Ollama's model-management surface is answered but not served. Leaving
++	// these unregistered means a 404, which clients read as "wrong server"
++	// and retry against; a structured 501 lets them disable the feature and
++	// keep using the routes that work.
++	app.POST("/api/pull", ollama.NotImplementedEndpoint("/api/pull", ollama.PullPushGuidance()))
++	app.POST("/api/push", ollama.NotImplementedEndpoint("/api/push", ollama.PullPushGuidance()))
++	app.POST("/api/create", ollama.NotImplementedEndpoint("/api/create", ollama.MutationGuidance()))
++	app.POST("/api/copy", ollama.NotImplementedEndpoint("/api/copy", ollama.MutationGuidance()))
++	app.DELETE("/api/delete", ollama.NotImplementedEndpoint("/api/delete", ollama.MutationGuidance()))
++	app.HEAD("/api/blobs/:digest", ollama.BlobEndpoint())
++	app.POST("/api/blobs/:digest", ollama.BlobEndpoint())
+ }
+ 
+ // RegisterOllamaRootEndpoint registers the Ollama "/" health check.
 diff --git a/core/schema/ollama.go b/core/schema/ollama.go
-index 8ea414d..6658268 100644
+index 8ea414d..b39a42d 100644
 --- a/core/schema/ollama.go
 +++ b/core/schema/ollama.go
 @@ -93,12 +93,42 @@ func jsonNumberToIntPtr(n *json.Number) (*int, error) {
@@ -3863,10 +4189,15 @@ index 8ea414d..6658268 100644
  }
  
  // OllamaChatRequest represents a request to the Ollama Chat API
-@@ -110,6 +140,12 @@ type OllamaChatRequest struct {
+@@ -110,6 +140,17 @@ type OllamaChatRequest struct {
  	Options  *OllamaOptions  `json:"options,omitempty"`
  	Tools    []any           `json:"tools,omitempty"`
  
++	// KeepAlive is Ollama's post-request model retention control: a duration
++	// string ("5m"), a number of seconds, or 0 to unload immediately. It is
++	// `any` because clients send all three shapes.
++	KeepAlive any `json:"keep_alive,omitempty"`
++
 +	// Think is Ollama's per-request reasoning toggle. It is tri-state: an
 +	// absent value leaves the model configuration's own reasoning default
 +	// alone, while true/false map onto the enable_thinking chat-template
@@ -3876,7 +4207,7 @@ index 8ea414d..6658268 100644
  	// Internal fields
  	Context context.Context    `json:"-"`
  	Cancel  context.CancelFunc `json:"-"`
-@@ -144,6 +180,11 @@ type OllamaChatResponse struct {
+@@ -144,6 +185,11 @@ type OllamaChatResponse struct {
  	PromptEvalDuration int64         `json:"prompt_eval_duration,omitempty"`
  	EvalCount          int           `json:"eval_count,omitempty"`
  	EvalDuration       int64         `json:"eval_duration,omitempty"`
@@ -3888,7 +4219,7 @@ index 8ea414d..6658268 100644
  }
  
  // OllamaGenerateRequest represents a request to the Ollama Generate API
-@@ -155,6 +196,14 @@ type OllamaGenerateRequest struct {
+@@ -155,6 +201,19 @@ type OllamaGenerateRequest struct {
  	Raw     bool           `json:"raw,omitempty"`
  	Format  any            `json:"format,omitempty"`
  	Options *OllamaOptions `json:"options,omitempty"`
@@ -3900,10 +4231,15 @@ index 8ea414d..6658268 100644
 +	// Think is the per-request reasoning toggle, tri-state exactly as on
 +	// OllamaChatRequest: absent leaves the model configuration's default.
 +	Think *bool `json:"think,omitempty"`
++
++	// KeepAlive is Ollama's post-request model retention control: a duration
++	// string ("5m"), a number of seconds, or 0 to unload immediately. It is
++	// `any` because clients send all three shapes.
++	KeepAlive any `json:"keep_alive,omitempty"`
  	// Context from a previous generate call for continuation
  	Context []int `json:"context,omitempty"`
  
-@@ -193,6 +242,13 @@ type OllamaGenerateResponse struct {
+@@ -193,6 +252,13 @@ type OllamaGenerateResponse struct {
  	PromptEvalDuration int64     `json:"prompt_eval_duration,omitempty"`
  	EvalCount          int       `json:"eval_count,omitempty"`
  	EvalDuration       int64     `json:"eval_duration,omitempty"`
@@ -3917,7 +4253,7 @@ index 8ea414d..6658268 100644
  }
  
  // OllamaEmbedRequest represents a request to the Ollama Embed API.
-@@ -206,6 +262,33 @@ type OllamaEmbedRequest struct {
+@@ -206,6 +272,33 @@ type OllamaEmbedRequest struct {
  	Options *OllamaOptions `json:"options,omitempty"`
  }
  
@@ -3951,7 +4287,7 @@ index 8ea414d..6658268 100644
  // ModelName implements the LocalAIRequest interface
  func (r *OllamaEmbedRequest) ModelName(s *string) string {
  	if s != nil {
-@@ -253,6 +336,11 @@ type OllamaEmbedResponse struct {
+@@ -253,6 +346,11 @@ type OllamaEmbedResponse struct {
  	PromptEvalCount int         `json:"prompt_eval_count,omitempty"`
  }
  
