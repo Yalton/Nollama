@@ -1,7 +1,7 @@
 # Nollama Native Chat Compatibility Qualification
 
 **Date:** 2026-08-28
-**Scope:** First implementation slice — native chat routed through the shared
+**Scope:** Native chat and native generate routed through the shared
 in-process chat engine. Lifecycle eviction, context telemetry, model management
 and any port cutover remain out of scope and are unchanged.
 **Outcome:** Native tools, structured output, Qwen vision, streaming and
@@ -16,7 +16,7 @@ Source and image:
 LocalAI source ref:    v4.9.0
 LocalAI source commit: f7ad3f70eb5d8a0ddf80e08557f0d7df28cf032e
 Image tag:             localai-compat:v4.9.0-ollama-compat
-Image ID:              sha256:a4e32fd7e14e5aab446d6b969ac458978a4db849580c6c62e22757a70f9a3beb
+Image ID:              sha256:90e0091b7ccd549741a701e9fef5a618238276eb5e2df59921c998f2dafd9054
 Binary version:        v4.9.0-compat
 ~~~
 
@@ -38,7 +38,7 @@ moving part is the compatibility patch.
 Qualification run:
 
 ~~~text
-Harness run id: 20260828T190256Z
+Harness run id: 20260828T211433Z
 Endpoint:       http://127.0.0.1:11435 (loopback only)
 ~~~
 
@@ -184,3 +184,91 @@ Production Ollama remains healthy on port 11434 with image
 `ollama/ollama:0.32.12`. The staging container was stopped after the run and no
 listener remains on 11435. No cutover was performed and none is proposed by
 this slice.
+
+
+---
+
+# Addendum: /api/generate through the shared engine
+
+**Image:** `sha256:90e0091b7ccd549741a701e9fef5a618238276eb5e2df59921c998f2dafd9054`
+**Source commit:** unchanged, `f7ad3f70eb5d8a0ddf80e08557f0d7df28cf032e`
+
+## Why this was needed
+
+`/api/generate` had **zero rows** in the gate matrix, and it still carried the
+defect `/api/chat` was fixed for. It built its canonical request from the
+prompt and scalar options only, kept just the raw callback text, and discarded
+the canonical choices. Concretely:
+
+- `format` was declared on the request schema and never read once, so every
+  structured-output request on the route generated unconstrained;
+- there was no `images` field at all, so the route could not do vision;
+- there was no `think` field;
+- `done_reason` was hardcoded to `stop`, so a max-token truncation reported a
+  natural finish.
+
+Nothing detected any of this, because nothing tested the route.
+
+## Result
+
+| Gate | PASS | BLOCKED |
+| --- | ---: | ---: |
+| context | 0 | 12 |
+| discovery | 8 | 1 |
+| embeddings | 9 | 0 |
+| errors | 3 | 0 |
+| framing | 4 | 0 |
+| generate | 9 | 2 |
+| show | 6 | 0 |
+| structured_json | 10 | 10 |
+| structured_schema | 10 | 10 |
+| survival | 2 | 1 |
+| tools | 52 | 0 |
+| vision | 6 | 0 |
+| vision_negative | 3 | 0 |
+| **total** | **122** | **36** |
+
+New `generate` rows, both models: plain completion, system prompt, NDJSON
+streaming, JSON mode, constrained schema, and vision through the request-level
+`images` array. `vision_negative` gains the native generate row, so an image
+sent to a text-only model now returns a structured 4xx on all three of
+`/api/chat`, `/v1/chat/completions` and `/api/generate`.
+
+Every `generate` row passes except `gpt-oss:20b` with `json` and `schema` —
+the same backend grammar crash already documented above, reproduced
+identically on the new route. `/api/generate` behaves exactly as `/api/chat`
+does, including where the backend is broken.
+
+## Still unimplemented on /api/generate
+
+Unchanged by this work and not claimed: the `context` continuation array
+(declared in the schema, never populated), `suffix`, and `template`.
+
+## A harness defect found during this qualification
+
+The first attempt at this run reported 107 blocked rows. One `qwen3.6:27b`
+load failed with CUDA OOM — 17.5 GiB requested on a 24 GiB card that another
+workload was still holding — and the server then put that model into a load
+cooldown. Every subsequent request failed fast with a message mentioning
+neither OOM nor CUDA, so the classifier filed 75 of them as `server_error`
+across gates that were never actually exercised.
+
+One environmental fault read as dozens of independent contract failures, which
+is the opposite of what the ledger is for. `cooldown` now classifies as
+`resource_exhausted`, so a cascade is visible as the single resource problem it
+is. The run recorded above was taken on a verified-idle GPU and contains zero
+`resource_exhausted` rows.
+
+## Isolation
+
+~~~text
+LISTEN 0 4096 0.0.0.0:11434  0.0.0.0:*
+LISTEN 0 4096    [::]:11434     [::]:*
+
+localai-compat removed
+ollama-ollama-1 up=running restarts=0 image=ollama/ollama:0.32.12
+{"version":"0.32.12"}
+models=10
+GPU 1 MiB
+/opt/ollama unchanged
+~~~
