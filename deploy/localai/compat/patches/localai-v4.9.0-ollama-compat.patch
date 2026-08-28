@@ -1,3 +1,685 @@
+diff --git a/core/http/endpoints/ollama/chat.go b/core/http/endpoints/ollama/chat.go
+index bddbabf..a45fc2b 100644
+--- a/core/http/endpoints/ollama/chat.go
++++ b/core/http/endpoints/ollama/chat.go
+@@ -31,31 +31,12 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
+ 		// Apply Ollama options to config
+ 		applyOllamaOptions(input.Options, cfg)
+ 
+-		// Convert Ollama messages to OpenAI format
+-		openAIMessages := ollamaMessagesToOpenAI(input.Messages)
+-
+-		// Build an OpenAI-compatible request
+-		openAIReq := &schema.OpenAIRequest{
+-			PredictionOptions: schema.PredictionOptions{
+-				BasicModelRequest: schema.BasicModelRequest{Model: input.Model},
+-			},
+-			Messages: openAIMessages,
+-			Stream:   input.IsStream(),
+-			Context:  input.Context,
+-			Cancel:   input.Cancel,
+-		}
+-
+-		if input.Options != nil {
+-			openAIReq.Temperature = input.Options.Temperature
+-			openAIReq.TopP = input.Options.TopP
+-			openAIReq.TopK = input.Options.TopK
+-			openAIReq.RepeatPenalty = input.Options.RepeatPenalty
+-			if input.Options.NumPredict != nil {
+-				openAIReq.Maxtokens = input.Options.NumPredict
+-			}
+-			if len(input.Options.Stop) > 0 {
+-				openAIReq.Stop = input.Options.Stop
+-			}
++		// Translate the native request into the canonical request the
++		// shared chat path consumes, preserving tools, format, thinking,
++		// tool results, and raw base64 images.
++		openAIReq, err := translateOllamaChatRequest(input)
++		if err != nil {
++			return ollamaError(c, 400, err.Error())
+ 		}
+ 
+ 		predInput := evaluator.TemplateMessages(*openAIReq, openAIReq.Messages, cfg, nil, false)
+diff --git a/core/http/endpoints/ollama/chat_translate.go b/core/http/endpoints/ollama/chat_translate.go
+new file mode 100644
+index 0000000..50738bc
+--- /dev/null
++++ b/core/http/endpoints/ollama/chat_translate.go
+@@ -0,0 +1,351 @@
++package ollama
++
++import (
++	"encoding/json"
++	"fmt"
++	"regexp"
++
++	"github.com/mudler/LocalAI/core/schema"
++	"github.com/mudler/LocalAI/pkg/functions"
++)
++
++// responseFormatSchemaName labels the schema LocalAI derives from Ollama's
++// `format` object. Ollama's native format has no name field, but the canonical
++// json_schema response format requires one.
++const responseFormatSchemaName = "nollama_response"
++
++// dataURIPattern matches `data:<mime>[;param=value...];base64,`. Native Ollama
++// images are raw base64, but clients ported from the OpenAI surface sometimes
++// send a data URI on the native route. The prefix is stripped exactly once:
++// the canonical multimodal path expects raw base64 and rejects a wrapped value
++// with "Invalid uri-encoded base64 value".
++var dataURIPattern = regexp.MustCompile(`^data:[^,]+?;base64,`)
++
++// translateOllamaChatRequest converts a native Ollama chat request into the
++// canonical OpenAI request the shared chat engine consumes. It is pure: it
++// touches no model configuration and loads no backend, so the whole native
++// wire contract is testable without inference.
++func translateOllamaChatRequest(input *schema.OllamaChatRequest) (*schema.OpenAIRequest, error) {
++	if input == nil {
++		return nil, fmt.Errorf("ollama chat request is nil")
++	}
++
++	messages, err := ollamaMessagesToOpenAI(input.Messages)
++	if err != nil {
++		return nil, err
++	}
++
++	request := &schema.OpenAIRequest{
++		PredictionOptions: schema.PredictionOptions{
++			BasicModelRequest: schema.BasicModelRequest{Model: input.Model},
++		},
++		Messages: messages,
++		Stream:   input.IsStream(),
++		Context:  input.Context,
++		Cancel:   input.Cancel,
++	}
++
++	responseFormat, err := ollamaFormatToOpenAI(input.Format)
++	if err != nil {
++		return nil, err
++	}
++	if responseFormat != nil {
++		request.ResponseFormat = responseFormat
++	}
++
++	tools, err := ollamaToolsToOpenAI(input.Tools)
++	if err != nil {
++		return nil, err
++	}
++	if len(tools) > 0 {
++		request.Tools = tools
++		for _, tool := range tools {
++			request.Functions = append(request.Functions, tool.Function)
++		}
++	}
++
++	// Ollama's tri-state `think` maps onto the enable_thinking chat-template
++	// kwarg. Leaving Metadata unset when think is absent preserves the model
++	// configuration's own reasoning default.
++	if input.Think != nil {
++		request.Metadata = map[string]string{
++			"enable_thinking": fmt.Sprintf("%t", *input.Think),
++		}
++	}
++
++	if input.Options != nil {
++		request.Temperature = input.Options.Temperature
++		request.TopP = input.Options.TopP
++		request.TopK = input.Options.TopK
++		request.RepeatPenalty = input.Options.RepeatPenalty
++		request.RepeatLastN = input.Options.RepeatLastN
++		request.Seed = input.Options.Seed
++		if input.Options.NumPredict != nil {
++			request.Maxtokens = input.Options.NumPredict
++		}
++		if len(input.Options.Stop) > 0 {
++			request.Stop = input.Options.Stop
++		}
++	}
++
++	return request, nil
++}
++
++// ollamaMessagesToOpenAI converts native Ollama messages into canonical
++// messages, preserving tool calls, tool-result metadata, reasoning, and raw
++// base64 images.
++func ollamaMessagesToOpenAI(messages []schema.OllamaMessage) ([]schema.Message, error) {
++	var result []schema.Message
++	for index, message := range messages {
++		converted := schema.Message{
++			Role:          message.Role,
++			StringContent: message.Content,
++			Content:       message.Content,
++			ToolCallID:    message.ToolCallID,
++		}
++
++		// Ollama names the tool a result came from with tool_name; accept the
++		// OpenAI spelling too rather than losing the correlation.
++		converted.Name = message.ToolName
++		if converted.Name == "" {
++			converted.Name = message.Name
++		}
++
++		if message.Thinking != "" {
++			reasoning := message.Thinking
++			converted.Reasoning = &reasoning
++		}
++
++		for _, image := range message.Images {
++			converted.StringImages = append(converted.StringImages, normalizeOllamaImage(image))
++		}
++
++		toolCalls, err := ollamaToolCallsToOpenAI(message.ToolCalls)
++		if err != nil {
++			return nil, fmt.Errorf("messages[%d]: %w", index, err)
++		}
++		converted.ToolCalls = toolCalls
++
++		result = append(result, converted)
++	}
++	return result, nil
++}
++
++// normalizeOllamaImage returns the raw base64 payload of a native image value,
++// stripping a data URI prefix exactly once when a client sends one.
++func normalizeOllamaImage(image string) string {
++	return dataURIPattern.ReplaceAllString(image, "")
++}
++
++// ollamaFormatToOpenAI maps Ollama's `format` onto a canonical response
++// format. "json" is Ollama's JSON mode; an object is a JSON schema. Anything
++// else is a client error rather than a silently unconstrained generation.
++func ollamaFormatToOpenAI(format any) (any, error) {
++	switch value := format.(type) {
++	case nil:
++		return nil, nil
++	case string:
++		switch value {
++		case "":
++			return nil, nil
++		case "json":
++			return map[string]any{"type": "json_object"}, nil
++		default:
++			return nil, fmt.Errorf("unsupported format %q: expected \"json\" or a JSON schema object", value)
++		}
++	case map[string]any:
++		if len(value) == 0 {
++			return nil, nil
++		}
++		return map[string]any{
++			"type": "json_schema",
++			"json_schema": map[string]any{
++				"name":   responseFormatSchemaName,
++				"strict": true,
++				"schema": value,
++			},
++		}, nil
++	default:
++		return nil, fmt.Errorf("unsupported format type %T: expected \"json\" or a JSON schema object", format)
++	}
++}
++
++// ollamaToolsToOpenAI decodes native tool declarations into canonical tools.
++// The native shape is the OpenAI tool shape, so this round-trips through JSON
++// rather than hand-copying fields.
++func ollamaToolsToOpenAI(tools []any) ([]functions.Tool, error) {
++	if len(tools) == 0 {
++		return nil, nil
++	}
++
++	encoded, err := json.Marshal(tools)
++	if err != nil {
++		return nil, fmt.Errorf("tools: %w", err)
++	}
++
++	var decoded []functions.Tool
++	if err := json.Unmarshal(encoded, &decoded); err != nil {
++		return nil, fmt.Errorf("tools: %w", err)
++	}
++
++	for index := range decoded {
++		if decoded[index].Function.Name == "" {
++			return nil, fmt.Errorf("tools[%d]: function name is required", index)
++		}
++		if decoded[index].Type == "" {
++			decoded[index].Type = "function"
++		}
++	}
++	return decoded, nil
++}
++
++// ollamaToolCallsToOpenAI converts native assistant tool calls into canonical
++// tool calls. Ollama encodes arguments as an object; the canonical form is a
++// JSON string, so the object is compacted rather than stringified as Go text.
++func ollamaToolCallsToOpenAI(toolCalls []any) ([]schema.ToolCall, error) {
++	if len(toolCalls) == 0 {
++		return nil, nil
++	}
++
++	var result []schema.ToolCall
++	for index, raw := range toolCalls {
++		encoded, err := json.Marshal(raw)
++		if err != nil {
++			return nil, fmt.Errorf("tool_calls[%d]: %w", index, err)
++		}
++
++		var wire struct {
++			ID       string `json:"id"`
++			Type     string `json:"type"`
++			Function struct {
++				Name      string          `json:"name"`
++				Arguments json.RawMessage `json:"arguments"`
++			} `json:"function"`
++		}
++		if err := json.Unmarshal(encoded, &wire); err != nil {
++			return nil, fmt.Errorf("tool_calls[%d]: %w", index, err)
++		}
++
++		if wire.Function.Name == "" {
++			return nil, fmt.Errorf("tool_calls[%d]: function name is required", index)
++		}
++
++		arguments, err := ollamaToolArgumentsToJSON(wire.Function.Arguments)
++		if err != nil {
++			return nil, fmt.Errorf("tool_calls[%d]: %w", index, err)
++		}
++
++		callType := wire.Type
++		if callType == "" {
++			callType = "function"
++		}
++
++		result = append(result, schema.ToolCall{
++			Index: index,
++			ID:    wire.ID,
++			Type:  callType,
++			FunctionCall: schema.FunctionCall{
++				Name:      wire.Function.Name,
++				Arguments: arguments,
++			},
++		})
++	}
++	return result, nil
++}
++
++// ollamaToolArgumentsToJSON normalizes native tool-call arguments to the
++// canonical compact JSON string. An object is compacted, a string is accepted
++// only when it already holds a JSON object, and an absent value becomes an
++// empty object. Every other shape is rejected: emitting a text fallback is
++// what made native tool calls arrive as prose in the first place.
++func ollamaToolArgumentsToJSON(raw json.RawMessage) (string, error) {
++	if len(raw) == 0 {
++		return "{}", nil
++	}
++
++	var decoded any
++	if err := json.Unmarshal(raw, &decoded); err != nil {
++		return "", fmt.Errorf("arguments: %w", err)
++	}
++
++	switch value := decoded.(type) {
++	case nil:
++		return "{}", nil
++	case map[string]any:
++		encoded, err := json.Marshal(value)
++		if err != nil {
++			return "", fmt.Errorf("arguments: %w", err)
++		}
++		return string(encoded), nil
++	case string:
++		if value == "" {
++			return "{}", nil
++		}
++		var nested map[string]any
++		if err := json.Unmarshal([]byte(value), &nested); err != nil {
++			return "", fmt.Errorf("arguments: expected a JSON object, got %q", value)
++		}
++		encoded, err := json.Marshal(nested)
++		if err != nil {
++			return "", fmt.Errorf("arguments: %w", err)
++		}
++		return string(encoded), nil
++	default:
++		return "", fmt.Errorf("arguments: expected a JSON object, got %T", decoded)
++	}
++}
++
++// choiceToOllamaMessage serializes a canonical choice back onto the native
++// wire. Tool calls become structured native tool calls with object-valued
++// arguments; they are never flattened into content, which is what made native
++// tool responses indistinguishable from prose.
++func choiceToOllamaMessage(choice schema.Choice) (schema.OllamaMessage, error) {
++	if choice.Message == nil {
++		return schema.OllamaMessage{}, fmt.Errorf("choice has no message")
++	}
++
++	role := choice.Message.Role
++	if role == "" {
++		role = "assistant"
++	}
++
++	message := schema.OllamaMessage{
++		Role:    role,
++		Content: messageContentString(choice.Message),
++	}
++
++	if choice.Message.Reasoning != nil {
++		message.Thinking = *choice.Message.Reasoning
++	}
++
++	for index, toolCall := range choice.Message.ToolCalls {
++		arguments := map[string]any{}
++		if toolCall.FunctionCall.Arguments != "" {
++			if err := json.Unmarshal([]byte(toolCall.FunctionCall.Arguments), &arguments); err != nil {
++				return schema.OllamaMessage{}, fmt.Errorf(
++					"tool_calls[%d]: arguments are not a JSON object: %w", index, err)
++			}
++		}
++		message.ToolCalls = append(message.ToolCalls, schema.OllamaToolCall{
++			Function: schema.OllamaToolCallFunction{
++				Name:      toolCall.FunctionCall.Name,
++				Arguments: arguments,
++			},
++		})
++	}
++
++	return message, nil
++}
++
++// messageContentString reads a canonical message's text, preferring the
++// staging buffer the templating path populates and falling back to the
++// serialized Content field.
++func messageContentString(message *schema.Message) string {
++	if message.StringContent != "" {
++		return message.StringContent
++	}
++	if text, ok := message.Content.(string); ok {
++		return text
++	}
++	return ""
++}
+diff --git a/core/http/endpoints/ollama/chat_translate_test.go b/core/http/endpoints/ollama/chat_translate_test.go
+new file mode 100644
+index 0000000..5b2489e
+--- /dev/null
++++ b/core/http/endpoints/ollama/chat_translate_test.go
+@@ -0,0 +1,277 @@
++package ollama
++
++import (
++	"encoding/json"
++
++	"github.com/mudler/LocalAI/core/schema"
++	. "github.com/onsi/ginkgo/v2"
++	. "github.com/onsi/gomega"
++	. "github.com/onsi/gomega/gstruct"
++)
++
++// ptr is local to this file so the translator specs do not pull in a helper
++// dependency just to build the pointer-valued request fields.
++func ptr[T any](v T) *T {
++	return &v
++}
++
++// These specs pin the pure translation layer between the Ollama native chat
++// wire format and LocalAI's canonical OpenAI request. The v4.9.0 native
++// handler dropped tools and format entirely and wrapped raw native base64 in
++// a second data URI, so native tool calls came back as prose, native schema
++// requests were unconstrained, and native vision requests were rejected by
++// the canonical path with "Invalid uri-encoded base64 value". Everything here
++// runs without a model load.
++var _ = Describe("Ollama native chat request translation", func() {
++	It("maps tools, format, thinking, options, and raw images", func() {
++		input := &schema.OllamaChatRequest{
++			Model: "qwen3.6:27b",
++			Think: ptr(false),
++			Format: map[string]any{
++				"type": "object",
++				"properties": map[string]any{
++					"answer": map[string]any{"type": "string", "enum": []any{"OK"}},
++				},
++				"required": []any{"answer"},
++			},
++			Options: &schema.OllamaOptions{
++				Seed:          ptr(7),
++				NumPredict:    ptr(32),
++				Temperature:   ptr(0.25),
++				TopP:          ptr(0.8),
++				TopK:          ptr(20),
++				RepeatPenalty: 1.15,
++				RepeatLastN:   64,
++				Stop:          []string{"</done>"},
++			},
++			Messages: []schema.OllamaMessage{{
++				Role: "user", Content: "inspect this", Images: []string{"AQI="},
++			}},
++			Tools: []any{map[string]any{
++				"type": "function",
++				"function": map[string]any{
++					"name":        "get_weather",
++					"description": "look up the weather",
++					"parameters":  map[string]any{"type": "object"},
++				},
++			}},
++		}
++
++		request, err := translateOllamaChatRequest(input)
++		Expect(err).NotTo(HaveOccurred())
++		Expect(request.Model).To(Equal("qwen3.6:27b"))
++		Expect(request.Messages).To(HaveLen(1))
++		Expect(request.Messages[0].StringImages).To(Equal([]string{"AQI="}))
++		Expect(request.Seed).To(HaveValue(Equal(7)))
++		Expect(request.Maxtokens).To(HaveValue(Equal(32)))
++		Expect(request.Temperature).To(HaveValue(Equal(0.25)))
++		Expect(request.TopP).To(HaveValue(Equal(0.8)))
++		Expect(request.TopK).To(HaveValue(Equal(20)))
++		Expect(request.RepeatPenalty).To(Equal(1.15))
++		Expect(request.RepeatLastN).To(Equal(64))
++		Expect(request.Stop).To(Equal([]string{"</done>"}))
++		Expect(request.Metadata).To(HaveKeyWithValue("enable_thinking", "false"))
++
++		Expect(request.Tools).To(HaveLen(1))
++		Expect(request.Tools[0].Type).To(Equal("function"))
++		Expect(request.Tools[0].Function.Name).To(Equal("get_weather"))
++		Expect(request.Functions).To(HaveLen(1))
++		Expect(request.Functions[0].Name).To(Equal("get_weather"))
++
++		Expect(request.ResponseFormat).To(MatchAllKeys(Keys{
++			"type":        Equal("json_schema"),
++			"json_schema": Not(BeNil()),
++		}))
++		jsonSchema, ok := request.ResponseFormat.(map[string]any)["json_schema"].(map[string]any)
++		Expect(ok).To(BeTrue())
++		Expect(jsonSchema).To(HaveKeyWithValue("name", "nollama_response"))
++		Expect(jsonSchema).To(HaveKeyWithValue("strict", true))
++		Expect(jsonSchema["schema"]).To(HaveKeyWithValue("type", "object"))
++	})
++
++	It("sets enable_thinking true for think:true and omits it when unset", func() {
++		enabled, err := translateOllamaChatRequest(&schema.OllamaChatRequest{
++			Model: "qwen3.6:27b", Think: ptr(true),
++		})
++		Expect(err).NotTo(HaveOccurred())
++		Expect(enabled.Metadata).To(HaveKeyWithValue("enable_thinking", "true"))
++
++		unset, err := translateOllamaChatRequest(&schema.OllamaChatRequest{Model: "qwen3.6:27b"})
++		Expect(err).NotTo(HaveOccurred())
++		Expect(unset.Metadata).To(BeEmpty())
++	})
++
++	It("maps format json to a json_object response format", func() {
++		responseFormat, err := ollamaFormatToOpenAI("json")
++		Expect(err).NotTo(HaveOccurred())
++		Expect(responseFormat).To(Equal(map[string]any{"type": "json_object"}))
++	})
++
++	It("treats an empty format as no response format", func() {
++		responseFormat, err := ollamaFormatToOpenAI("")
++		Expect(err).NotTo(HaveOccurred())
++		Expect(responseFormat).To(BeNil())
++	})
++
++	It("round-trips native tool messages and rejects malformed format", func() {
++		toolMessage := schema.OllamaMessage{
++			Role: "assistant",
++			ToolCalls: []any{map[string]any{
++				"function": map[string]any{
++					"name":      "get_weather",
++					"arguments": map[string]any{"city": "Madison"},
++				},
++			}},
++		}
++		messages, err := ollamaMessagesToOpenAI([]schema.OllamaMessage{toolMessage})
++		Expect(err).NotTo(HaveOccurred())
++		Expect(messages[0].ToolCalls).To(HaveLen(1))
++		Expect(messages[0].ToolCalls[0].Type).To(Equal("function"))
++		Expect(messages[0].ToolCalls[0].FunctionCall.Name).To(Equal("get_weather"))
++		Expect(messages[0].ToolCalls[0].FunctionCall.Arguments).To(MatchJSON(`{"city":"Madison"}`))
++
++		_, err = ollamaFormatToOpenAI(42)
++		Expect(err).To(MatchError(ContainSubstring("format")))
++	})
++
++	It("accepts tool-call arguments already encoded as a JSON string", func() {
++		messages, err := ollamaMessagesToOpenAI([]schema.OllamaMessage{{
++			Role: "assistant",
++			ToolCalls: []any{map[string]any{
++				"function": map[string]any{
++					"name":      "get_weather",
++					"arguments": `{"city":"Madison"}`,
++				},
++			}},
++		}})
++		Expect(err).NotTo(HaveOccurred())
++		Expect(messages[0].ToolCalls[0].FunctionCall.Arguments).To(MatchJSON(`{"city":"Madison"}`))
++	})
++
++	It("encodes a missing or empty tool-call argument set as an empty object", func() {
++		messages, err := ollamaMessagesToOpenAI([]schema.OllamaMessage{{
++			Role: "assistant",
++			ToolCalls: []any{map[string]any{
++				"function": map[string]any{"name": "list_models"},
++			}},
++		}})
++		Expect(err).NotTo(HaveOccurred())
++		Expect(messages[0].ToolCalls[0].FunctionCall.Arguments).To(Equal("{}"))
++	})
++
++	It("rejects a tool call whose arguments are not an object", func() {
++		_, err := ollamaMessagesToOpenAI([]schema.OllamaMessage{{
++			Role: "assistant",
++			ToolCalls: []any{map[string]any{
++				"function": map[string]any{"name": "get_weather", "arguments": 42},
++			}},
++		}})
++		Expect(err).To(MatchError(ContainSubstring("arguments")))
++	})
++
++	It("rejects a tool call with no function name", func() {
++		_, err := ollamaMessagesToOpenAI([]schema.OllamaMessage{{
++			Role:      "assistant",
++			ToolCalls: []any{map[string]any{"function": map[string]any{}}},
++		}})
++		Expect(err).To(MatchError(ContainSubstring("name")))
++	})
++
++	It("carries tool-result metadata onto the canonical message", func() {
++		messages, err := ollamaMessagesToOpenAI([]schema.OllamaMessage{{
++			Role:       "tool",
++			Content:    "72F and clear",
++			ToolName:   "get_weather",
++			ToolCallID: "call_1",
++		}})
++		Expect(err).NotTo(HaveOccurred())
++		Expect(messages[0].Role).To(Equal("tool"))
++		Expect(messages[0].Name).To(Equal("get_weather"))
++		Expect(messages[0].ToolCallID).To(Equal("call_1"))
++		Expect(messages[0].StringContent).To(Equal("72F and clear"))
++	})
++
++	It("keeps native images as raw base64 and strips a data URI prefix exactly once", func() {
++		messages, err := ollamaMessagesToOpenAI([]schema.OllamaMessage{{
++			Role: "user",
++			Images: []string{
++				"AQI=",
++				"data:image/png;base64,AQI=",
++				"data:image/jpeg;charset=utf-8;base64,AQI=",
++			},
++		}})
++		Expect(err).NotTo(HaveOccurred())
++		Expect(messages[0].StringImages).To(Equal([]string{"AQI=", "AQI=", "AQI="}))
++	})
++})
++
++var _ = Describe("Ollama native chat response serialization", func() {
++	It("serializes a plain assistant choice", func() {
++		message, err := choiceToOllamaMessage(schema.Choice{
++			Message: &schema.Message{Role: "assistant", StringContent: "hello"},
++		})
++		Expect(err).NotTo(HaveOccurred())
++		Expect(message.Role).To(Equal("assistant"))
++		Expect(message.Content).To(Equal("hello"))
++		Expect(message.ToolCalls).To(BeEmpty())
++	})
++
++	It("serializes canonical tool calls with object-valued arguments", func() {
++		message, err := choiceToOllamaMessage(schema.Choice{
++			Message: &schema.Message{
++				Role: "assistant",
++				ToolCalls: []schema.ToolCall{{
++					Type: "function",
++					FunctionCall: schema.FunctionCall{
++						Name:      "get_weather",
++						Arguments: `{"city":"Madison"}`,
++					},
++				}},
++			},
++		})
++		Expect(err).NotTo(HaveOccurred())
++		Expect(message.Content).To(BeEmpty())
++
++		encoded, err := json.Marshal(message)
++		Expect(err).NotTo(HaveOccurred())
++		var decoded map[string]any
++		Expect(json.Unmarshal(encoded, &decoded)).To(Succeed())
++		toolCalls, ok := decoded["tool_calls"].([]any)
++		Expect(ok).To(BeTrue())
++		Expect(toolCalls).To(HaveLen(1))
++		function, ok := toolCalls[0].(map[string]any)["function"].(map[string]any)
++		Expect(ok).To(BeTrue())
++		Expect(function).To(HaveKeyWithValue("name", "get_weather"))
++		Expect(function["arguments"]).To(Equal(map[string]any{"city": "Madison"}))
++	})
++
++	It("retains reasoning in the native thinking field", func() {
++		message, err := choiceToOllamaMessage(schema.Choice{
++			Message: &schema.Message{
++				Role:          "assistant",
++				StringContent: "42",
++				Reasoning:     ptr("counting"),
++			},
++		})
++		Expect(err).NotTo(HaveOccurred())
++		Expect(message.Thinking).To(Equal("counting"))
++		Expect(message.Content).To(Equal("42"))
++	})
++
++	It("rejects a tool call whose canonical arguments are not valid JSON", func() {
++		_, err := choiceToOllamaMessage(schema.Choice{
++			Message: &schema.Message{
++				Role: "assistant",
++				ToolCalls: []schema.ToolCall{{
++					FunctionCall: schema.FunctionCall{Name: "get_weather", Arguments: "not json"},
++				}},
++			},
++		})
++		Expect(err).To(MatchError(ContainSubstring("arguments")))
++	})
++
++	It("rejects a choice with no message", func() {
++		_, err := choiceToOllamaMessage(schema.Choice{})
++		Expect(err).To(HaveOccurred())
++	})
++})
 diff --git a/core/http/endpoints/ollama/embed.go b/core/http/endpoints/ollama/embed.go
 index 2d7428b..2358999 100644
 --- a/core/http/endpoints/ollama/embed.go
@@ -119,6 +801,36 @@ index 2d7428b..2358999 100644
 +
 +	return allEmbeddings, promptEvalCount, nil
 +}
+diff --git a/core/http/endpoints/ollama/helpers.go b/core/http/endpoints/ollama/helpers.go
+index 3eece8e..dbd3df7 100644
+--- a/core/http/endpoints/ollama/helpers.go
++++ b/core/http/endpoints/ollama/helpers.go
+@@ -79,24 +79,3 @@ func applyOllamaOptions(opts *schema.OllamaOptions, cfg *config.ModelConfig) {
+ 		cfg.ContextSize = &numCtx
+ 	}
+ }
+-
+-// ollamaMessagesToOpenAI converts Ollama messages to OpenAI-compatible messages
+-func ollamaMessagesToOpenAI(messages []schema.OllamaMessage) []schema.Message {
+-	var result []schema.Message
+-	for _, msg := range messages {
+-		openAIMsg := schema.Message{
+-			Role:          msg.Role,
+-			StringContent: msg.Content,
+-			Content:       msg.Content,
+-		}
+-
+-		// Convert base64 images to data URIs
+-		for _, img := range msg.Images {
+-			dataURI := fmt.Sprintf("data:image/png;base64,%s", img)
+-			openAIMsg.StringImages = append(openAIMsg.StringImages, dataURI)
+-		}
+-
+-		result = append(result, openAIMsg)
+-	}
+-	return result
+-}
+\ No newline at end of file
 diff --git a/core/http/endpoints/ollama/models.go b/core/http/endpoints/ollama/models.go
 index 60e58b9..70dd48e 100644
 --- a/core/http/endpoints/ollama/models.go
@@ -314,10 +1026,67 @@ index 6e8d976..de39364 100644
  	// Model management endpoints (no model-specific middleware needed)
  	app.GET("/api/tags", ollama.ListModelsEndpoint(application.ModelConfigLoader(), application.ModelLoader()))
 diff --git a/core/schema/ollama.go b/core/schema/ollama.go
-index 8ea414d..7c2b551 100644
+index 8ea414d..a7fdffa 100644
 --- a/core/schema/ollama.go
 +++ b/core/schema/ollama.go
-@@ -206,6 +206,33 @@ type OllamaEmbedRequest struct {
+@@ -93,12 +93,42 @@ func jsonNumberToIntPtr(n *json.Number) (*int, error) {
+ 	return &i, nil
+ }
+ 
+-// OllamaMessage represents a message in Ollama chat format
++// OllamaMessage represents a message in Ollama chat format.
++//
++// ToolCalls stays []any so inbound assistant turns keep decoding whatever
++// shape a client replays, while outbound responses put OllamaToolCall values
++// in the same slice to emit the canonical Ollama wire shape.
+ type OllamaMessage struct {
+ 	Role      string   `json:"role"`
+ 	Content   string   `json:"content"`
+ 	Images    []string `json:"images,omitempty"`
+ 	ToolCalls []any    `json:"tool_calls,omitempty"`
++
++	// Thinking carries reasoning content on both directions of the native
++	// wire, matching Ollama's `thinking` message field.
++	Thinking string `json:"thinking,omitempty"`
++
++	// Name and ToolName both identify the tool a `role: "tool"` result came
++	// from. Ollama emits tool_name; name is accepted because OpenAI-shaped
++	// clients pointed at /api/chat send that spelling instead. ToolCallID
++	// correlates the result with the assistant tool call that requested it.
++	Name       string `json:"name,omitempty"`
++	ToolName   string `json:"tool_name,omitempty"`
++	ToolCallID string `json:"tool_call_id,omitempty"`
++}
++
++// OllamaToolCall is the native wire shape for a tool call in a response.
++// Ollama serializes arguments as a JSON object, not as the JSON-encoded
++// string the OpenAI API uses, so clients that follow the Ollama docs can read
++// tool_calls[].function.arguments directly.
++type OllamaToolCall struct {
++	Function OllamaToolCallFunction `json:"function"`
++}
++
++// OllamaToolCallFunction is the function half of an OllamaToolCall.
++type OllamaToolCallFunction struct {
++	Name      string         `json:"name"`
++	Arguments map[string]any `json:"arguments"`
+ }
+ 
+ // OllamaChatRequest represents a request to the Ollama Chat API
+@@ -110,6 +140,12 @@ type OllamaChatRequest struct {
+ 	Options  *OllamaOptions  `json:"options,omitempty"`
+ 	Tools    []any           `json:"tools,omitempty"`
+ 
++	// Think is Ollama's per-request reasoning toggle. It is tri-state: an
++	// absent value leaves the model configuration's own reasoning default
++	// alone, while true/false map onto the enable_thinking chat-template
++	// kwarg the backend reads.
++	Think *bool `json:"think,omitempty"`
++
+ 	// Internal fields
+ 	Context context.Context    `json:"-"`
+ 	Cancel  context.CancelFunc `json:"-"`
+@@ -206,6 +242,33 @@ type OllamaEmbedRequest struct {
  	Options *OllamaOptions `json:"options,omitempty"`
  }
  
@@ -351,7 +1120,7 @@ index 8ea414d..7c2b551 100644
  // ModelName implements the LocalAIRequest interface
  func (r *OllamaEmbedRequest) ModelName(s *string) string {
  	if s != nil {
-@@ -253,6 +280,11 @@ type OllamaEmbedResponse struct {
+@@ -253,6 +316,11 @@ type OllamaEmbedResponse struct {
  	PromptEvalCount int         `json:"prompt_eval_count,omitempty"`
  }
  
