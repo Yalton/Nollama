@@ -435,15 +435,21 @@ write_native_structured_payload() {
   fi
 }
 
+# Both protocols must disable thinking for structured output, or the
+# comparison is not like for like. A JSON grammar admits only JSON, so a model
+# that opens a thinking block can never emit the closing tag: the constrained
+# object is produced correctly but attributed to reasoning, and the response
+# carries empty content. The native payload already sends think:false;
+# reasoning_effort "none" is the OpenAI spelling of the same instruction.
 write_openai_structured_payload() {
   local model=$1 format=$2 output=$3
   if [[ $format == schema ]]; then
     jq -n --arg model "$model" --argjson schema "$structured_schema" '
-      {model:$model,stream:false,temperature:0,messages:[{role:"user",content:"Return the required JSON object."}],response_format:{type:"json_schema",json_schema:{name:"answer_count",strict:true,schema:$schema}}}
+      {model:$model,stream:false,temperature:0,reasoning_effort:"none",messages:[{role:"user",content:"Return the required JSON object."}],response_format:{type:"json_schema",json_schema:{name:"answer_count",strict:true,schema:$schema}}}
     ' > "$output"
   else
     jq -n --arg model "$model" --arg instruction 'Return exactly {"answer":"OK","count":42}.' '
-      {model:$model,stream:false,temperature:0,messages:[{role:"user",content:$instruction}],response_format:{type:"json_object"}}
+      {model:$model,stream:false,temperature:0,reasoning_effort:"none",messages:[{role:"user",content:$instruction}],response_format:{type:"json_object"}}
     ' > "$output"
   fi
 }
@@ -948,7 +954,7 @@ run_helper_regression_checks() {
   write_native_structured_payload 'self-test-model' json "$native_payload"
   jq -e '.format == "json" and .messages[0].content == "Return exactly {\"answer\":\"OK\",\"count\":42}."' "$native_payload" >/dev/null || return 1
   write_openai_structured_payload 'self-test-model' json "$openai_payload"
-  jq -e '.response_format == {type:"json_object"} and .messages[0].content == "Return exactly {\"answer\":\"OK\",\"count\":42}."' "$openai_payload" >/dev/null || return 1
+  jq -e '.response_format == {type:"json_object"} and .reasoning_effort == "none" and .messages[0].content == "Return exactly {\"answer\":\"OK\",\"count\":42}."' "$openai_payload" >/dev/null || return 1
 
   write_filler "$filler" 1000 NEEDLE_A NEEDLE_B NEEDLE_C
   printf ' Return all three sentinels exactly.' >> "$filler"
