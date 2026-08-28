@@ -978,6 +978,1291 @@ index b13cf59..ef2c669 100644
  	})
  
  	Describe("ListModelsEndpoint", func() {
+diff --git a/core/http/endpoints/openai/chat.go b/core/http/endpoints/openai/chat.go
+index fcec189..87542dc 100644
+--- a/core/http/endpoints/openai/chat.go
++++ b/core/http/endpoints/openai/chat.go
+@@ -161,9 +161,12 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
+ 			return forwardCloudProxyOpenAIViaBackend(c, config, input, ml, startupOptions)
+ 		}
+ 
+-		funcs := input.Functions
+-		shouldUseFn := len(input.Functions) > 0 && config.ShouldUseFunctions()
+-		strictMode := false
++		engine := &ChatEngine{
++			ModelConfigLoader: cl,
++			ModelLoader:       ml,
++			Evaluator:         evaluator,
++			ApplicationConfig: startupOptions,
++		}
+ 
+ 		// MCP tool injection: when mcp_servers is set in metadata and model has MCP config
+ 		var mcpExecutor mcpTools.ToolExecutor
+@@ -193,10 +196,9 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
+ 				return echo.NewHTTPError(http.StatusInternalServerError, "discover assistant tools: "+discErr.Error())
+ 			}
+ 			for _, fn := range mcpFuncs {
+-				funcs = append(funcs, fn)
++				input.Functions = append(input.Functions, fn)
+ 				input.Tools = append(input.Tools, functions.Tool{Type: "function", Function: fn})
+ 			}
+-			shouldUseFn = len(funcs) > 0 && config.ShouldUseFunctions()
+ 
+ 			// Prepend the embedded system prompt unless the caller supplied
+ 			// their own system message. Why: the prompt is what teaches the
+@@ -235,11 +237,10 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
+ 					mcpFuncs, discErr := mcpExecutor.DiscoverTools(c.Request().Context())
+ 					if discErr == nil {
+ 						for _, fn := range mcpFuncs {
+-							funcs = append(funcs, fn)
++							input.Functions = append(input.Functions, fn)
+ 							input.Tools = append(input.Tools, functions.Tool{Type: "function", Function: fn})
+ 						}
+-						shouldUseFn = len(funcs) > 0 && config.ShouldUseFunctions()
+-						xlog.Debug("MCP tools injected", "count", len(mcpFuncs), "total_funcs", len(funcs))
++						xlog.Debug("MCP tools injected", "count", len(mcpFuncs), "total_funcs", len(input.Functions))
+ 					} else {
+ 						xlog.Error("Failed to discover MCP tools", "error", discErr)
+ 					}
+@@ -252,6 +253,14 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
+ 			return err
+ 		}
+ 
++		predInput, funcs, shouldUseFn, err := engine.Prepare(input, config)
++		if err != nil {
++			if IsUnsupportedModalityError(err) {
++				return echo.NewHTTPError(http.StatusBadRequest, err.Error())
++			}
++			return err
++		}
++
+ 		xlog.Debug("Tool call routing decision",
+ 			"shouldUseFn", shouldUseFn,
+ 			"len(input.Functions)", len(input.Functions),
+@@ -260,137 +269,13 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
+ 			"config.FunctionToCall()", config.FunctionToCall(),
+ 		)
+ 
+-		for _, f := range input.Functions {
+-			if f.Strict {
+-				strictMode = true
+-				break
+-			}
+-		}
+-
+-		// Allow the user to set custom actions via config file
+-		// to be "embedded" in each model
+-		noActionName := "answer"
+-		noActionDescription := "use this action to answer without performing any action"
+-
+-		if config.FunctionsConfig.NoActionFunctionName != "" {
+-			noActionName = config.FunctionsConfig.NoActionFunctionName
+-		}
+-		if config.FunctionsConfig.NoActionDescriptionName != "" {
+-			noActionDescription = config.FunctionsConfig.NoActionDescriptionName
+-		}
+-
+-		// If we are using a response format, we need to generate a grammar for it
+-		if config.ResponseFormatMap != nil {
+-			d := schema.ChatCompletionResponseFormat{}
+-			dat, err := json.Marshal(config.ResponseFormatMap)
+-			if err != nil {
+-				return err
+-			}
+-			err = json.Unmarshal(dat, &d)
+-			if err != nil {
+-				return err
+-			}
+-
+-			switch d.Type {
+-			case "json_object":
+-				input.Grammar = functions.JSONBNF
+-			case "json_schema":
+-				d := schema.JsonSchemaRequest{}
+-				dat, err := json.Marshal(config.ResponseFormatMap)
+-				if err != nil {
+-					return err
+-				}
+-				err = json.Unmarshal(dat, &d)
+-				if err != nil {
+-					return err
+-				}
+-				fs := &functions.JSONFunctionStructure{
+-					AnyOf: []functions.Item{d.JsonSchema.Schema},
+-				}
+-				g, err := fs.Grammar(config.FunctionsConfig.GrammarOptions()...)
+-				if err == nil {
+-					input.Grammar = g
+-				} else {
+-					xlog.Error("Failed generating grammar", "error", err)
+-				}
+-			}
+-		}
+-
+-		config.Grammar = input.Grammar
+-
+-		if shouldUseFn {
+-			xlog.Debug("Response needs to process functions")
+-		}
+-
+-		switch {
+-		// Generates grammar with internal's LocalAI engine
+-		case (!config.FunctionsConfig.GrammarConfig.NoGrammar || strictMode) && shouldUseFn:
+-			noActionGrammar := functions.Function{
+-				Name:        noActionName,
+-				Description: noActionDescription,
+-				Parameters: map[string]any{
+-					"properties": map[string]any{
+-						"message": map[string]any{
+-							"type":        "string",
+-							"description": "The message to reply the user with",
+-						},
+-					},
+-				},
+-			}
+-
+-			// Append the no action function
+-			if !config.FunctionsConfig.DisableNoAction && !strictMode {
+-				funcs = append(funcs, noActionGrammar)
+-			}
+-
+-			// Force picking one of the functions by the request
+-			if config.FunctionToCall() != "" {
+-				funcs = funcs.Select(config.FunctionToCall())
+-			}
+-
+-			// Update input grammar or json_schema based on use_llama_grammar option
+-			jsStruct := funcs.ToJSONStructure(config.FunctionsConfig.FunctionNameKey, config.FunctionsConfig.FunctionNameKey)
+-			g, err := jsStruct.Grammar(config.FunctionsConfig.GrammarOptions()...)
+-			if err == nil {
+-				config.Grammar = g
+-			} else {
+-				xlog.Error("Failed generating grammar", "error", err)
+-			}
+-		case input.JSONFunctionGrammarObject != nil:
+-			g, err := input.JSONFunctionGrammarObject.Grammar(config.FunctionsConfig.GrammarOptions()...)
+-			if err == nil {
+-				config.Grammar = g
+-			} else {
+-				xlog.Error("Failed generating grammar", "error", err)
+-			}
+-
+-		default:
+-			// Force picking one of the functions by the request
+-			if config.FunctionToCall() != "" {
+-				funcs = funcs.Select(config.FunctionToCall())
+-			}
+-		}
+-
+-		// process functions if we have any defined or if we have a function call string
++		noActionName, _ := noActionNames(config)
+ 
+ 		// functions are not supported in stream mode (yet?)
+ 		toStream := input.Stream
+ 
+ 		xlog.Debug("Parameters", "config", config)
+ 
+-		var predInput string
+-
+-		// If we are using the tokenizer template, we don't need to process the messages
+-		// unless we are processing functions
+-		if !config.TemplateConfig.UseTokenizerTemplate {
+-			predInput = evaluator.TemplateMessages(*input, input.Messages, config, funcs, shouldUseFn)
+-
+-			xlog.Debug("Prompt (after templating)", "prompt", predInput)
+-			if config.Grammar != "" {
+-				xlog.Debug("Grammar", "grammar", config.Grammar)
+-			}
+-		}
+-
+ 		switch {
+ 		case toStream:
+ 
+@@ -426,10 +311,10 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
+ 
+ 				go func() {
+ 					if !shouldUseFn {
+-						u, err := processStream(predInput, input, config, cl, startupOptions, ml, responses, id, created)
++						u, err := processStream(predInput, input, config, engine, responses, id, created)
+ 						ended <- streamWorkerResult{usage: u, err: err}
+ 					} else {
+-						u, err := processStreamWithTools(noActionName, predInput, input, config, cl, startupOptions, ml, responses, id, created, &textContentToReturn)
++						u, err := processStreamWithTools(noActionName, predInput, input, config, engine, responses, id, created, &textContentToReturn)
+ 						ended <- streamWorkerResult{usage: u, err: err}
+ 					}
+ 				}()
+@@ -709,240 +594,21 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
+ 					}
+ 				}
+ 
+-				// Detect if thinking token is already in prompt or template
+-				var template string
+-				if config.TemplateConfig.UseTokenizerTemplate {
+-					template = config.GetModelTemplate() // TODO: this should be the parsed jinja template. But for now this is the best we can do.
+-				} else {
+-					template = predInput
+-				}
+-				thinkingStartToken := reason.DetectThinkingStartToken(template, &config.ReasoningConfig)
+-
+-				xlog.Debug("Thinking start token", "thinkingStartToken", thinkingStartToken, "template", template)
+-
+-				// When shouldUseFn, the callback just stores the raw text — tool parsing
+-				// is deferred to after ComputeChoices so we can check chat deltas first
+-				// and avoid redundant Go-side parsing.
+-				var cbRawResult, cbReasoning string
+-
+-				tokenCallback := func(s string, c *[]schema.Choice) {
+-					reasoning, s := reason.ExtractReasoningWithConfig(s, thinkingStartToken, config.ReasoningConfig)
+-
+-					if !shouldUseFn {
+-						stopReason := FinishReasonStop
+-						message := &schema.Message{Role: "assistant", Content: &s}
+-						if reasoning != "" {
+-							message.Reasoning = &reasoning
+-						}
+-						*c = append(*c, schema.Choice{FinishReason: &stopReason, Index: 0, Message: message})
+-						return
+-					}
+-
+-					// Store raw text for deferred tool parsing
+-					cbRawResult = s
+-					cbReasoning = reasoning
+-				}
+-
+-				var result []schema.Choice
+-				var tokenUsage backend.TokenUsage
+-				var err error
+-
+-				var chatDeltas []*pb.ChatDelta
+-				result, tokenUsage, chatDeltas, err = ComputeChoices(
+-					input,
+-					predInput,
+-					config,
+-					cl,
+-					startupOptions,
+-					ml,
+-					tokenCallback,
+-					nil,
+-					func(attempt int) bool {
+-						if !shouldUseFn {
+-							return false
+-						}
+-						// Retry when backend produced only reasoning and no content/tool calls.
+-						// Full tool parsing is deferred until after ComputeChoices returns
+-						// (when chat deltas are available), but we can detect the empty case here.
+-						if cbRawResult == "" && textContentToReturn == "" {
+-							xlog.Warn("Backend produced reasoning without actionable content, retrying",
+-								"reasoning_len", len(cbReasoning), "attempt", attempt+1)
+-							cbRawResult = ""
+-							cbReasoning = ""
+-							textContentToReturn = ""
+-							return true
+-						}
+-						return false
+-					},
+-				)
++				execution, err := engine.Execute(input, config, predInput, funcs, shouldUseFn, nil)
+ 				if err != nil {
++					if IsUnsupportedModalityError(err) {
++						return echo.NewHTTPError(http.StatusBadRequest, err.Error())
++					}
+ 					return err
+ 				}
+ 
+-				// For non-tool requests: prefer C++ autoparser chat deltas over
+-				// Go-side tag extraction (which can mangle output when thinkingStartToken
+-				// differs from the model's actual reasoning tags, e.g. Gemma 4).
+-				if !shouldUseFn {
+-					result = applyAutoparserOverride(chatDeltas, thinkingStartToken, config.ReasoningConfig, result)
+-				}
+-
+-				// Tool parsing is deferred here (only when shouldUseFn) so chat deltas are available
+-				if shouldUseFn {
+-					var funcResults []functions.FuncCallResults
+-
+-					// Try pre-parsed tool calls from C++ autoparser first
+-					if deltaToolCalls := functions.ToolCallsFromChatDeltas(chatDeltas); len(deltaToolCalls) > 0 {
+-						xlog.Debug("[ChatDeltas] non-SSE: using C++ autoparser tool calls, skipping Go-side parsing", "count", len(deltaToolCalls))
+-						funcResults = deltaToolCalls
+-						textContentToReturn = functions.ContentFromChatDeltas(chatDeltas)
+-						cbReasoning = functions.ReasoningFromChatDeltas(chatDeltas)
+-					} else if deltaContent := functions.ContentFromChatDeltas(chatDeltas); len(chatDeltas) > 0 && deltaContent != "" {
+-						// ChatDeltas have content but no tool calls — model answered without using tools.
+-						// This happens with thinking models (e.g. Gemma 4) where the Go-side reasoning
+-						// extraction misclassifies clean content as reasoning, leaving cbRawResult empty.
+-						xlog.Debug("[ChatDeltas] non-SSE: using C++ autoparser content (no tool calls)", "content_len", len(deltaContent))
+-						textContentToReturn = deltaContent
+-						cbReasoning = functions.ReasoningFromChatDeltas(chatDeltas)
+-					} else {
+-						// Fallback: parse tool calls from raw text
+-						xlog.Debug("[ChatDeltas] non-SSE: no chat deltas, falling back to Go-side text parsing")
+-						textContentToReturn = functions.ParseTextContent(cbRawResult, config.FunctionsConfig)
+-						cbRawResult = functions.CleanupLLMResult(cbRawResult, config.FunctionsConfig)
+-						funcResults = functions.ParseFunctionCall(cbRawResult, config.FunctionsConfig)
+-					}
+-
+-					// Content-based tool call fallback: if no tool calls were found,
+-					// try parsing the raw result — ParseFunctionCall handles detection internally.
+-					if len(funcResults) == 0 {
+-						contentFuncResults := functions.ParseFunctionCall(cbRawResult, config.FunctionsConfig)
+-						if len(contentFuncResults) > 0 {
+-							funcResults = contentFuncResults
+-							textContentToReturn = functions.StripToolCallMarkup(cbRawResult)
+-						}
+-					}
++				result := execution.Choices
++				tokenUsage := execution.Usage
+ 
+-					noActionsToRun := len(funcResults) > 0 && funcResults[0].Name == noActionName || len(funcResults) == 0
+-
+-					switch {
+-					case noActionsToRun:
+-						// Use textContentToReturn if available (e.g. from ChatDeltas),
+-						// otherwise fall back to cbRawResult for legacy Go-side parsing.
+-						questionInput := cbRawResult
+-						if textContentToReturn != "" {
+-							questionInput = textContentToReturn
+-						}
+-						qResult, qErr := handleQuestion(config, funcResults, questionInput, predInput)
+-						if qErr != nil {
+-							xlog.Error("error handling question", "error", qErr)
+-						}
+-
+-						stopReason := FinishReasonStop
+-						message := &schema.Message{Role: "assistant", Content: &qResult}
+-						if cbReasoning != "" {
+-							message.Reasoning = &cbReasoning
+-						}
+-						result = append(result, schema.Choice{
+-							FinishReason: &stopReason,
+-							Message:      message,
+-						})
+-					default:
+-						toolCallsReason := FinishReasonToolCalls
+-						toolChoice := schema.Choice{
+-							FinishReason: &toolCallsReason,
+-							Message: &schema.Message{
+-								Role: "assistant",
+-							},
+-						}
+-						if cbReasoning != "" {
+-							toolChoice.Message.Reasoning = &cbReasoning
+-						}
+-
+-						for _, ss := range funcResults {
+-							name, args := ss.Name, ss.Arguments
+-							toolCallID := ss.ID
+-							if toolCallID == "" {
+-								toolCallID = id
+-							}
+-							if len(input.Tools) > 0 {
+-								toolChoice.Message.Content = textContentToReturn
+-								toolChoice.Message.ToolCalls = append(toolChoice.Message.ToolCalls,
+-									schema.ToolCall{
+-										ID:   toolCallID,
+-										Type: "function",
+-										FunctionCall: schema.FunctionCall{
+-											Name:      name,
+-											Arguments: args,
+-										},
+-									},
+-								)
+-							} else {
+-								// Deprecated function_call format
+-								functionCallReason := FinishReasonFunctionCall
+-								message := &schema.Message{
+-									Role:    "assistant",
+-									Content: &textContentToReturn,
+-									FunctionCall: map[string]any{
+-										"name":      name,
+-										"arguments": args,
+-									},
+-								}
+-								if cbReasoning != "" {
+-									message.Reasoning = &cbReasoning
+-								}
+-								result = append(result, schema.Choice{
+-									FinishReason: &functionCallReason,
+-									Message:      message,
+-								})
+-							}
+-						}
+-
+-						if len(input.Tools) > 0 {
+-							result = append(result, toolChoice)
+-						}
+-					}
+-				}
+-
+-				// Automatic tool parsing fallback: when no tools/functions were in the
+-				// request but the model emitted tool call markup, parse and surface them.
+-				if !shouldUseFn && config.FunctionsConfig.AutomaticToolParsingFallback && len(result) > 0 {
+-					for i, choice := range result {
+-						if choice.Message == nil || choice.Message.Content == nil {
+-							continue
+-						}
+-						contentStr, ok := choice.Message.Content.(string)
+-						if !ok || contentStr == "" {
+-							continue
+-						}
+-						parsed := functions.ParseFunctionCall(contentStr, config.FunctionsConfig)
+-						if len(parsed) == 0 {
+-							continue
+-						}
+-						stripped := functions.StripToolCallMarkup(contentStr)
+-						toolCallsReason := FinishReasonToolCalls
+-						result[i].FinishReason = &toolCallsReason
+-						if stripped != "" {
+-							result[i].Message.Content = &stripped
+-						} else {
+-							result[i].Message.Content = nil
+-						}
+-						for _, fc := range parsed {
+-							toolCallID := fc.ID
+-							if toolCallID == "" {
+-								toolCallID = id
+-							}
+-							result[i].Message.ToolCalls = append(result[i].Message.ToolCalls,
+-								schema.ToolCall{
+-									ID:   toolCallID,
+-									Type: "function",
+-									FunctionCall: schema.FunctionCall{
+-										Name:      fc.Name,
+-										Arguments: fc.Arguments,
+-									},
+-								},
+-							)
+-						}
+-					}
+-				}
++				// The engine leaves an unparsed tool call's ID empty because
++				// each protocol names calls differently. OpenAI reuses the
++				// response ID, which is what clients correlate against.
++				AssignToolCallIDs(result, id)
+ 
+ 				// MCP server-side tool execution loop:
+ 				// If we have MCP tools and the model returned tool_calls, execute MCP tools
+diff --git a/core/http/endpoints/openai/chat_engine.go b/core/http/endpoints/openai/chat_engine.go
+new file mode 100644
+index 0000000..1946bd7
+--- /dev/null
++++ b/core/http/endpoints/openai/chat_engine.go
+@@ -0,0 +1,525 @@
++package openai
++
++import (
++	"encoding/json"
++	"errors"
++	"fmt"
++
++	"github.com/mudler/LocalAI/core/backend"
++	"github.com/mudler/LocalAI/core/config"
++	"github.com/mudler/LocalAI/core/schema"
++	"github.com/mudler/LocalAI/core/templates"
++	"github.com/mudler/LocalAI/pkg/functions"
++	pb "github.com/mudler/LocalAI/pkg/grpc/proto"
++	"github.com/mudler/LocalAI/pkg/model"
++	reason "github.com/mudler/LocalAI/pkg/reasoning"
++
++	"github.com/mudler/xlog"
++)
++
++// ChatExecution is the protocol-neutral result of one inference pass:
++// canonical choices with structured tool calls and reasoning, the token usage,
++// and the raw C++ autoparser deltas for callers that need the pre-merge view.
++type ChatExecution struct {
++	Choices    []schema.Choice
++	Usage      backend.TokenUsage
++	ChatDeltas []*pb.ChatDelta
++}
++
++// UnsupportedModalityError reports that a request carries an input modality
++// the model cannot accept. It is raised before the backend is touched so every
++// protocol can answer with a client error instead of surfacing a backend
++// failure as a 500.
++type UnsupportedModalityError struct {
++	Model    string
++	Modality string
++}
++
++func (e *UnsupportedModalityError) Error() string {
++	return fmt.Sprintf("unsupported modality %q for model %q", e.Modality, e.Model)
++}
++
++// IsUnsupportedModalityError reports whether err is an unsupported-modality
++// rejection, so HTTP handlers can map it to 400 rather than 500.
++func IsUnsupportedModalityError(err error) bool {
++	var target *UnsupportedModalityError
++	return errors.As(err, &target)
++}
++
++// ChatEngine owns the in-process chat semantics shared by every chat protocol
++// LocalAI serves: grammar construction, the function list, modality checks,
++// inference, and canonical choice finalization. HTTP handlers own request
++// binding, protocol framing, and serialization; they never re-implement any of
++// the above and never call another protocol's HTTP endpoint to get it.
++type ChatEngine struct {
++	ModelConfigLoader *config.ModelConfigLoader
++	ModelLoader       *model.ModelLoader
++	Evaluator         *templates.Evaluator
++	ApplicationConfig *config.ApplicationConfig
++}
++
++// Prepare merges per-request values into the model configuration, validates
++// input modalities, selects the grammar, and renders the prompt. It returns
++// the effective function list and whether tool calling is engaged, both of
++// which Execute needs verbatim.
++func (e *ChatEngine) Prepare(
++	req *schema.OpenAIRequest,
++	cfg *config.ModelConfig,
++) (string, functions.Functions, bool, error) {
++	// The OpenAI middleware performs this merge for /v1 requests. Native
++	// protocols reach the engine with a translated request and no equivalent
++	// middleware pass, so the merge lives here where both paths share it. It
++	// is idempotent, so running it twice on the OpenAI path is harmless.
++	if req.ResponseFormat != nil {
++		switch responseFormat := req.ResponseFormat.(type) {
++		case string:
++			cfg.ResponseFormat = responseFormat
++		case map[string]any:
++			cfg.ResponseFormatMap = responseFormat
++		}
++	}
++	if len(req.Metadata) > 0 {
++		cfg.RequestMetadata = req.Metadata
++	}
++	cfg.ApplyReasoningEffort(req.ReasoningEffort)
++
++	if err := checkInputModalities(req, cfg); err != nil {
++		return "", nil, false, err
++	}
++
++	funcs := req.Functions
++	useFunctions := len(funcs) > 0 && cfg.ShouldUseFunctions()
++
++	strictMode := false
++	for _, function := range req.Functions {
++		if function.Strict {
++			strictMode = true
++			break
++		}
++	}
++
++	noActionName, noActionDescription := noActionNames(cfg)
++
++	// If we are using a response format, we need to generate a grammar for it
++	if cfg.ResponseFormatMap != nil {
++		responseFormat := schema.ChatCompletionResponseFormat{}
++		encoded, err := json.Marshal(cfg.ResponseFormatMap)
++		if err != nil {
++			return "", nil, false, err
++		}
++		if err := json.Unmarshal(encoded, &responseFormat); err != nil {
++			return "", nil, false, err
++		}
++
++		switch responseFormat.Type {
++		case "json_object":
++			req.Grammar = functions.JSONBNF
++		case "json_schema":
++			jsonSchema := schema.JsonSchemaRequest{}
++			encoded, err := json.Marshal(cfg.ResponseFormatMap)
++			if err != nil {
++				return "", nil, false, err
++			}
++			if err := json.Unmarshal(encoded, &jsonSchema); err != nil {
++				return "", nil, false, err
++			}
++			structure := &functions.JSONFunctionStructure{
++				AnyOf: []functions.Item{jsonSchema.JsonSchema.Schema},
++			}
++			grammar, err := structure.Grammar(cfg.FunctionsConfig.GrammarOptions()...)
++			if err == nil {
++				req.Grammar = grammar
++			} else {
++				xlog.Error("Failed generating grammar", "error", err)
++			}
++		}
++	}
++
++	cfg.Grammar = req.Grammar
++
++	if useFunctions {
++		xlog.Debug("Response needs to process functions")
++	}
++
++	switch {
++	// Generates grammar with internal's LocalAI engine
++	case (!cfg.FunctionsConfig.GrammarConfig.NoGrammar || strictMode) && useFunctions:
++		noActionGrammar := functions.Function{
++			Name:        noActionName,
++			Description: noActionDescription,
++			Parameters: map[string]any{
++				"properties": map[string]any{
++					"message": map[string]any{
++						"type":        "string",
++						"description": "The message to reply the user with",
++					},
++				},
++			},
++		}
++
++		// Append the no action function
++		if !cfg.FunctionsConfig.DisableNoAction && !strictMode {
++			funcs = append(funcs, noActionGrammar)
++		}
++
++		// Force picking one of the functions by the request
++		if cfg.FunctionToCall() != "" {
++			funcs = funcs.Select(cfg.FunctionToCall())
++		}
++
++		// Update input grammar or json_schema based on use_llama_grammar option
++		structure := funcs.ToJSONStructure(cfg.FunctionsConfig.FunctionNameKey, cfg.FunctionsConfig.FunctionNameKey)
++		grammar, err := structure.Grammar(cfg.FunctionsConfig.GrammarOptions()...)
++		if err == nil {
++			cfg.Grammar = grammar
++		} else {
++			xlog.Error("Failed generating grammar", "error", err)
++		}
++	case req.JSONFunctionGrammarObject != nil:
++		grammar, err := req.JSONFunctionGrammarObject.Grammar(cfg.FunctionsConfig.GrammarOptions()...)
++		if err == nil {
++			cfg.Grammar = grammar
++		} else {
++			xlog.Error("Failed generating grammar", "error", err)
++		}
++
++	default:
++		// Force picking one of the functions by the request
++		if cfg.FunctionToCall() != "" {
++			funcs = funcs.Select(cfg.FunctionToCall())
++		}
++	}
++
++	// If we are using the tokenizer template, we don't need to process the
++	// messages unless we are processing functions
++	var prompt string
++	if !cfg.TemplateConfig.UseTokenizerTemplate {
++		prompt = e.Evaluator.TemplateMessages(*req, req.Messages, cfg, funcs, useFunctions)
++		xlog.Debug("Prompt (after templating)", "prompt", prompt)
++		if cfg.Grammar != "" {
++			xlog.Debug("Grammar", "grammar", cfg.Grammar)
++		}
++	}
++
++	return prompt, funcs, useFunctions, nil
++}
++
++// Execute runs one inference pass and returns canonical choices. onToken, when
++// non-nil, receives every generated token so a protocol can stream; it is the
++// only streaming-specific input the engine takes, and the returned choices are
++// identical either way.
++func (e *ChatEngine) Execute(
++	req *schema.OpenAIRequest,
++	cfg *config.ModelConfig,
++	prompt string,
++	funcs functions.Functions,
++	useFunctions bool,
++	onToken func(string, backend.TokenUsage) bool,
++) (ChatExecution, error) {
++	noActionName, _ := noActionNames(cfg)
++
++	// Detect if the thinking token is already in the prompt or template
++	template := prompt
++	if cfg.TemplateConfig.UseTokenizerTemplate {
++		// TODO: this should be the parsed jinja template. But for now this is
++		// the best we can do.
++		template = cfg.GetModelTemplate()
++	}
++	thinkingStartToken := reason.DetectThinkingStartToken(template, &cfg.ReasoningConfig)
++
++	xlog.Debug("Thinking start token", "thinkingStartToken", thinkingStartToken, "template", template)
++
++	// When useFunctions is set the callback only stores the raw text: tool
++	// parsing is deferred until after ComputeChoices so the C++ autoparser's
++	// chat deltas win over redundant Go-side parsing.
++	var rawResult, rawReasoning string
++
++	collect := func(text string, choices *[]schema.Choice) {
++		reasoning, text := reason.ExtractReasoningWithConfig(text, thinkingStartToken, cfg.ReasoningConfig)
++
++		if !useFunctions {
++			stopReason := FinishReasonStop
++			message := &schema.Message{Role: "assistant", Content: &text}
++			if reasoning != "" {
++				message.Reasoning = &reasoning
++			}
++			*choices = append(*choices, schema.Choice{FinishReason: &stopReason, Index: 0, Message: message})
++			return
++		}
++
++		rawResult = text
++		rawReasoning = reasoning
++	}
++
++	choices, usage, chatDeltas, err := ComputeChoices(
++		req,
++		prompt,
++		cfg,
++		e.ModelConfigLoader,
++		e.ApplicationConfig,
++		e.ModelLoader,
++		collect,
++		onToken,
++		func(attempt int) bool {
++			if !useFunctions {
++				return false
++			}
++			// Retry when the backend produced only reasoning and no content or
++			// tool calls. Full tool parsing is deferred until the deltas are
++			// available, but the empty case is already detectable here.
++			if rawResult == "" {
++				xlog.Warn("Backend produced reasoning without actionable content, retrying",
++					"reasoning_len", len(rawReasoning), "attempt", attempt+1)
++				rawResult = ""
++				rawReasoning = ""
++				return true
++			}
++			return false
++		},
++	)
++	if err != nil {
++		return ChatExecution{}, err
++	}
++
++	choices = e.finalizeChoices(req, cfg, prompt, noActionName, thinkingStartToken, useFunctions, rawResult, rawReasoning, chatDeltas, choices)
++
++	// If generation hit the max_tokens ceiling, report "length" instead of a
++	// natural "stop" (issue #9716). Tool/function finish reasons are untouched.
++	if reachedTokenBudget(usage.Completion, cfg.Maxtokens) {
++		for i := range choices {
++			if choices[i].FinishReason != nil && *choices[i].FinishReason == FinishReasonStop {
++				lengthReason := FinishReasonLength
++				choices[i].FinishReason = &lengthReason
++			}
++		}
++	}
++
++	return ChatExecution{Choices: choices, Usage: usage, ChatDeltas: chatDeltas}, nil
++}
++
++// finalizeChoices turns one inference pass into canonical choices: it prefers
++// the C++ autoparser's structured tool calls, falls back to Go-side text
++// parsing, and never leaves tool-call markup sitting in message content. It is
++// pure with respect to the backend, so the whole contract is testable without
++// an inference run.
++func (e *ChatEngine) finalizeChoices(
++	req *schema.OpenAIRequest,
++	cfg *config.ModelConfig,
++	prompt string,
++	noActionName string,
++	thinkingStartToken string,
++	useFunctions bool,
++	rawResult string,
++	rawReasoning string,
++	chatDeltas []*pb.ChatDelta,
++	choices []schema.Choice,
++) []schema.Choice {
++	var textContent string
++
++	// For non-tool requests: prefer C++ autoparser chat deltas over Go-side
++	// tag extraction (which can mangle output when thinkingStartToken differs
++	// from the model's actual reasoning tags, e.g. Gemma 4).
++	if !useFunctions {
++		choices = applyAutoparserOverride(chatDeltas, thinkingStartToken, cfg.ReasoningConfig, choices)
++	}
++
++	if useFunctions {
++		var funcResults []functions.FuncCallResults
++
++		// Try pre-parsed tool calls from the C++ autoparser first
++		if deltaToolCalls := functions.ToolCallsFromChatDeltas(chatDeltas); len(deltaToolCalls) > 0 {
++			xlog.Debug("[ChatDeltas] using C++ autoparser tool calls, skipping Go-side parsing", "count", len(deltaToolCalls))
++			funcResults = deltaToolCalls
++			textContent = functions.ContentFromChatDeltas(chatDeltas)
++			rawReasoning = functions.ReasoningFromChatDeltas(chatDeltas)
++		} else if deltaContent := functions.ContentFromChatDeltas(chatDeltas); len(chatDeltas) > 0 && deltaContent != "" {
++			// Deltas have content but no tool calls — the model answered
++			// without using tools. This happens with thinking models (e.g.
++			// Gemma 4) where Go-side reasoning extraction misclassifies clean
++			// content as reasoning, leaving rawResult empty.
++			xlog.Debug("[ChatDeltas] using C++ autoparser content (no tool calls)", "content_len", len(deltaContent))
++			textContent = deltaContent
++			rawReasoning = functions.ReasoningFromChatDeltas(chatDeltas)
++		} else {
++			// Fallback: parse tool calls from raw text
++			xlog.Debug("[ChatDeltas] no chat deltas, falling back to Go-side text parsing")
++			textContent = functions.ParseTextContent(rawResult, cfg.FunctionsConfig)
++			rawResult = functions.CleanupLLMResult(rawResult, cfg.FunctionsConfig)
++			funcResults = functions.ParseFunctionCall(rawResult, cfg.FunctionsConfig)
++		}
++
++		// Content-based tool call fallback: if no tool calls were found, try
++		// parsing the raw result — ParseFunctionCall handles detection itself.
++		if len(funcResults) == 0 {
++			contentFuncResults := functions.ParseFunctionCall(rawResult, cfg.FunctionsConfig)
++			if len(contentFuncResults) > 0 {
++				funcResults = contentFuncResults
++				textContent = functions.StripToolCallMarkup(rawResult)
++			}
++		}
++
++		noActionsToRun := len(funcResults) > 0 && funcResults[0].Name == noActionName || len(funcResults) == 0
++
++		switch {
++		case noActionsToRun:
++			// Use textContent when available (e.g. from ChatDeltas), otherwise
++			// fall back to rawResult for legacy Go-side parsing.
++			questionInput := rawResult
++			if textContent != "" {
++				questionInput = textContent
++			}
++			answer, err := handleQuestion(cfg, funcResults, questionInput, prompt)
++			if err != nil {
++				xlog.Error("error handling question", "error", err)
++			}
++
++			stopReason := FinishReasonStop
++			message := &schema.Message{Role: "assistant", Content: &answer}
++			if rawReasoning != "" {
++				message.Reasoning = &rawReasoning
++			}
++			choices = append(choices, schema.Choice{
++				FinishReason: &stopReason,
++				Message:      message,
++			})
++		default:
++			toolCallsReason := FinishReasonToolCalls
++			toolChoice := schema.Choice{
++				FinishReason: &toolCallsReason,
++				Message: &schema.Message{
++					Role: "assistant",
++				},
++			}
++			if rawReasoning != "" {
++				toolChoice.Message.Reasoning = &rawReasoning
++			}
++
++			for _, funcResult := range funcResults {
++				name, args := funcResult.Name, funcResult.Arguments
++				if len(req.Tools) > 0 {
++					toolChoice.Message.Content = textContent
++					toolChoice.Message.ToolCalls = append(toolChoice.Message.ToolCalls,
++						schema.ToolCall{
++							ID:   funcResult.ID,
++							Type: "function",
++							FunctionCall: schema.FunctionCall{
++								Name:      name,
++								Arguments: args,
++							},
++						},
++					)
++				} else {
++					// Deprecated function_call format
++					functionCallReason := FinishReasonFunctionCall
++					message := &schema.Message{
++						Role:    "assistant",
++						Content: &textContent,
++						FunctionCall: map[string]any{
++							"name":      name,
++							"arguments": args,
++						},
++					}
++					if rawReasoning != "" {
++						message.Reasoning = &rawReasoning
++					}
++					choices = append(choices, schema.Choice{
++						FinishReason: &functionCallReason,
++						Message:      message,
++					})
++				}
++			}
++
++			if len(req.Tools) > 0 {
++				choices = append(choices, toolChoice)
++			}
++		}
++	}
++
++	// Automatic tool parsing fallback: when no tools/functions were in the
++	// request but the model emitted tool call markup, parse and surface them.
++	if !useFunctions && cfg.FunctionsConfig.AutomaticToolParsingFallback && len(choices) > 0 {
++		for i, choice := range choices {
++			if choice.Message == nil || choice.Message.Content == nil {
++				continue
++			}
++			content, ok := choice.Message.Content.(string)
++			if !ok || content == "" {
++				continue
++			}
++			parsed := functions.ParseFunctionCall(content, cfg.FunctionsConfig)
++			if len(parsed) == 0 {
++				continue
++			}
++			stripped := functions.StripToolCallMarkup(content)
++			toolCallsReason := FinishReasonToolCalls
++			choices[i].FinishReason = &toolCallsReason
++			if stripped != "" {
++				choices[i].Message.Content = &stripped
++			} else {
++				choices[i].Message.Content = nil
++			}
++			for _, parsedCall := range parsed {
++				choices[i].Message.ToolCalls = append(choices[i].Message.ToolCalls,
++					schema.ToolCall{
++						ID:   parsedCall.ID,
++						Type: "function",
++						FunctionCall: schema.FunctionCall{
++							Name:      parsedCall.Name,
++							Arguments: parsedCall.Arguments,
++						},
++					},
++				)
++			}
++		}
++	}
++
++	return choices
++}
++
++// AssignToolCallIDs fills in a fallback ID for every tool call the parser left
++// unidentified. The engine leaves the ID empty because each protocol names
++// calls differently: OpenAI reuses the response ID, and the Ollama native wire
++// has no tool-call ID at all.
++func AssignToolCallIDs(choices []schema.Choice, fallbackID string) {
++	for i := range choices {
++		if choices[i].Message == nil {
++			continue
++		}
++		for j := range choices[i].Message.ToolCalls {
++			if choices[i].Message.ToolCalls[j].ID == "" {
++				choices[i].Message.ToolCalls[j].ID = fallbackID
++			}
++		}
++	}
++}
++
++// noActionNames resolves the no-action function's name and description, which
++// a model config can override.
++func noActionNames(cfg *config.ModelConfig) (string, string) {
++	// Allow the user to set custom actions via config file to be "embedded" in
++	// each model
++	name := "answer"
++	description := "use this action to answer without performing any action"
++
++	if cfg.FunctionsConfig.NoActionFunctionName != "" {
++		name = cfg.FunctionsConfig.NoActionFunctionName
++	}
++	if cfg.FunctionsConfig.NoActionDescriptionName != "" {
++		description = cfg.FunctionsConfig.NoActionDescriptionName
++	}
++	return name, description
++}
++
++// checkInputModalities rejects a request whose messages carry an input
++// modality the model cannot accept, before any backend work happens. Only
++// images are checked today: a model without a vision tower otherwise fails
++// deep inside the backend and surfaces as a server error rather than the
++// client error it is.
++func checkInputModalities(req *schema.OpenAIRequest, cfg *config.ModelConfig) error {
++	for _, message := range req.Messages {
++		if len(message.StringImages) > 0 && !cfg.VisionSupported() {
++			return &UnsupportedModalityError{Model: req.Model, Modality: "image"}
++		}
++	}
++	return nil
++}
+diff --git a/core/http/endpoints/openai/chat_engine_test.go b/core/http/endpoints/openai/chat_engine_test.go
+new file mode 100644
+index 0000000..ae54d06
+--- /dev/null
++++ b/core/http/endpoints/openai/chat_engine_test.go
+@@ -0,0 +1,192 @@
++package openai
++
++import (
++	"github.com/mudler/LocalAI/core/config"
++	"github.com/mudler/LocalAI/core/schema"
++	"github.com/mudler/LocalAI/pkg/functions"
++	pb "github.com/mudler/LocalAI/pkg/grpc/proto"
++	. "github.com/onsi/ginkgo/v2"
++	. "github.com/onsi/gomega"
++)
++
++// The chat engine is the protocol-neutral half of chat: response-format
++// grammar, the shared function list, modality preflight, and canonical choice
++// finalization. Both the OpenAI HTTP handler and the Ollama native handler run
++// through it, so these specs pin the behavior once, without a model load.
++var _ = Describe("ChatEngine.Prepare", func() {
++	newEngine := func() *ChatEngine {
++		return &ChatEngine{ApplicationConfig: &config.ApplicationConfig{}}
++	}
++
++	// UseTokenizerTemplate keeps Prepare out of the evaluator, so these specs
++	// exercise config merging and grammar selection alone.
++	newConfig := func() *config.ModelConfig {
++		cfg := &config.ModelConfig{}
++		cfg.TemplateConfig.UseTokenizerTemplate = true
++		return cfg
++	}
++
++	It("compiles a json_object response format into the JSON grammar", func() {
++		cfg := newConfig()
++		request := &schema.OpenAIRequest{
++			ResponseFormat: map[string]any{"type": "json_object"},
++		}
++
++		_, _, _, err := newEngine().Prepare(request, cfg)
++		Expect(err).NotTo(HaveOccurred())
++		Expect(cfg.ResponseFormatMap).To(HaveKeyWithValue("type", "json_object"))
++		Expect(cfg.Grammar).To(Equal(functions.JSONBNF))
++	})
++
++	It("compiles a json_schema response format with an enum into a grammar", func() {
++		cfg := newConfig()
++		request := &schema.OpenAIRequest{
++			ResponseFormat: map[string]any{
++				"type": "json_schema",
++				"json_schema": map[string]any{
++					"name":   "nollama_response",
++					"strict": true,
++					"schema": map[string]any{
++						"type": "object",
++						"properties": map[string]any{
++							"answer": map[string]any{"type": "string", "enum": []any{"OK"}},
++						},
++					},
++				},
++			},
++		}
++
++		_, _, _, err := newEngine().Prepare(request, cfg)
++		Expect(err).NotTo(HaveOccurred())
++		Expect(cfg.Grammar).NotTo(BeEmpty())
++		Expect(cfg.Grammar).To(ContainSubstring("OK"))
++	})
++
++	It("leaves the grammar empty when no response format is requested", func() {
++		cfg := newConfig()
++
++		_, _, useFunctions, err := newEngine().Prepare(&schema.OpenAIRequest{}, cfg)
++		Expect(err).NotTo(HaveOccurred())
++		Expect(cfg.Grammar).To(BeEmpty())
++		Expect(useFunctions).To(BeFalse())
++	})
++
++	It("carries request metadata onto the model configuration", func() {
++		cfg := newConfig()
++		request := &schema.OpenAIRequest{Metadata: map[string]string{"enable_thinking": "false"}}
++
++		_, _, _, err := newEngine().Prepare(request, cfg)
++		Expect(err).NotTo(HaveOccurred())
++		Expect(cfg.RequestMetadata).To(HaveKeyWithValue("enable_thinking", "false"))
++	})
++
++	It("rejects image input for a model without vision support", func() {
++		cfg := newConfig()
++		request := &schema.OpenAIRequest{
++			PredictionOptions: schema.PredictionOptions{
++				BasicModelRequest: schema.BasicModelRequest{Model: "gpt-oss:20b"},
++			},
++			Messages: []schema.Message{{Role: "user", StringImages: []string{"AQI="}}},
++		}
++
++		_, _, _, err := newEngine().Prepare(request, cfg)
++		Expect(err).To(HaveOccurred())
++		Expect(IsUnsupportedModalityError(err)).To(BeTrue())
++		Expect(err.Error()).To(ContainSubstring("unsupported modality"))
++	})
++
++	It("accepts image input for a model with vision support", func() {
++		cfg := newConfig()
++		cfg.MMProj = "mmproj.gguf"
++		request := &schema.OpenAIRequest{
++			PredictionOptions: schema.PredictionOptions{
++				BasicModelRequest: schema.BasicModelRequest{Model: "qwen3.6:27b"},
++			},
++			Messages: []schema.Message{{Role: "user", StringImages: []string{"AQI="}}},
++		}
++
++		_, _, _, err := newEngine().Prepare(request, cfg)
++		Expect(err).NotTo(HaveOccurred())
++	})
++})
++
++var _ = Describe("ChatEngine choice finalization", func() {
++	engine := &ChatEngine{ApplicationConfig: &config.ApplicationConfig{}}
++
++	toolRequest := func() *schema.OpenAIRequest {
++		return &schema.OpenAIRequest{
++			Tools: []functions.Tool{{
++				Type:     "function",
++				Function: functions.Function{Name: "get_weather"},
++			}},
++			Functions: functions.Functions{{Name: "get_weather"}},
++		}
++	}
++
++	It("promotes C++ autoparser tool-call deltas to canonical tool calls", func() {
++		deltas := []*pb.ChatDelta{{
++			ToolCalls: []*pb.ToolCallDelta{{
++				Index:     0,
++				Id:        "call_1",
++				Name:      "get_weather",
++				Arguments: `{"city":"Madison"}`,
++			}},
++		}}
++
++		choices := engine.finalizeChoices(
++			toolRequest(), &config.ModelConfig{}, "prompt", "answer", "", true, "", "", deltas, nil)
++
++		Expect(choices).To(HaveLen(1))
++		Expect(choices[0].FinishReason).To(HaveValue(Equal(FinishReasonToolCalls)))
++		Expect(choices[0].Message.ToolCalls).To(HaveLen(1))
++		Expect(choices[0].Message.ToolCalls[0].FunctionCall.Name).To(Equal("get_weather"))
++		Expect(choices[0].Message.ToolCalls[0].FunctionCall.Arguments).To(MatchJSON(`{"city":"Madison"}`))
++	})
++
++	It("extracts a tool call emitted as raw JSON text and leaves no markup in content", func() {
++		raw := `{"name":"get_weather","arguments":{"city":"Madison"}}`
++
++		choices := engine.finalizeChoices(
++			toolRequest(), &config.ModelConfig{}, "prompt", "answer", "", true, raw, "", nil, nil)
++
++		Expect(choices).To(HaveLen(1))
++		Expect(choices[0].Message.ToolCalls).To(HaveLen(1))
++		Expect(choices[0].Message.ToolCalls[0].FunctionCall.Name).To(Equal("get_weather"))
++		Expect(choices[0].Message.ToolCalls[0].FunctionCall.Arguments).To(MatchJSON(`{"city":"Madison"}`))
++
++		content, _ := choices[0].Message.Content.(string)
++		Expect(content).NotTo(ContainSubstring("<function="))
++		Expect(content).NotTo(ContainSubstring("get_weather"))
++	})
++
++	It("keeps the reasoning captured alongside a tool call", func() {
++		deltas := []*pb.ChatDelta{{
++			ReasoningContent: "checking the forecast",
++			ToolCalls: []*pb.ToolCallDelta{{
++				Index: 0, Name: "get_weather", Arguments: `{}`,
++			}},
++		}}
++
++		choices := engine.finalizeChoices(
++			toolRequest(), &config.ModelConfig{}, "prompt", "answer", "", true, "", "", deltas, nil)
++
++		Expect(choices).To(HaveLen(1))
++		Expect(choices[0].Message.Reasoning).To(HaveValue(Equal("checking the forecast")))
++	})
++
++	It("passes plain choices through untouched when no functions are in play", func() {
++		content := "hello"
++		stop := FinishReasonStop
++		existing := []schema.Choice{{
++			FinishReason: &stop,
++			Message:      &schema.Message{Role: "assistant", Content: &content},
++		}}
++
++		choices := engine.finalizeChoices(
++			&schema.OpenAIRequest{}, &config.ModelConfig{}, "prompt", "answer", "", false, "", "", nil, existing)
++
++		Expect(choices).To(HaveLen(1))
++		Expect(choices[0].Message.ToolCalls).To(BeEmpty())
++		Expect(choices[0].Message.Content).To(HaveValue(Equal("hello")))
++	})
++})
+diff --git a/core/http/endpoints/openai/chat_stream_usage_test.go b/core/http/endpoints/openai/chat_stream_usage_test.go
+index 7f7338e..80585f9 100644
+--- a/core/http/endpoints/openai/chat_stream_usage_test.go
++++ b/core/http/endpoints/openai/chat_stream_usage_test.go
+@@ -288,7 +288,7 @@ var _ = Describe("streaming workers surface final TokenUsage (issue #9927)", fun
+ 			responses := make(chan schema.OpenAIResponse)
+ 			done := drainResponses(responses)
+ 
+-			actual, err := processStream("prompt", req, cfg, nil, appCfg, nil, responses, "req-1", 0)
++			actual, err := processStream("prompt", req, cfg, &ChatEngine{ApplicationConfig: appCfg}, responses, "req-1", 0)
+ 			<-done
+ 
+ 			Expect(err).ToNot(HaveOccurred())
+@@ -306,7 +306,7 @@ var _ = Describe("streaming workers surface final TokenUsage (issue #9927)", fun
+ 			responses := make(chan schema.OpenAIResponse)
+ 			done := drainResponses(responses)
+ 
+-			actual, err := processStream("prompt", req, cfg, nil, appCfg, nil, responses, "req-1", 0)
++			actual, err := processStream("prompt", req, cfg, &ChatEngine{ApplicationConfig: appCfg}, responses, "req-1", 0)
+ 			<-done
+ 
+ 			Expect(err).ToNot(HaveOccurred())
+@@ -328,7 +328,7 @@ var _ = Describe("streaming workers surface final TokenUsage (issue #9927)", fun
+ 			done := drainResponses(responses)
+ 			var textContent string
+ 
+-			actual, err := processStreamWithTools("none", "prompt", req, cfg, nil, appCfg, nil, responses, "req-1", 0, &textContent)
++			actual, err := processStreamWithTools("none", "prompt", req, cfg, &ChatEngine{ApplicationConfig: appCfg}, responses, "req-1", 0, &textContent)
+ 			<-done
+ 
+ 			Expect(err).ToNot(HaveOccurred())
+@@ -351,7 +351,7 @@ var _ = Describe("streaming workers surface final TokenUsage (issue #9927)", fun
+ 			done := drainResponses(responses)
+ 			var textContent string
+ 
+-			actual, err := processStreamWithTools("none", "prompt", req, cfg, nil, appCfg, nil, responses, "req-1", 0, &textContent)
++			actual, err := processStreamWithTools("none", "prompt", req, cfg, &ChatEngine{ApplicationConfig: appCfg}, responses, "req-1", 0, &textContent)
+ 			<-done
+ 
+ 			Expect(err).ToNot(HaveOccurred())
+diff --git a/core/http/endpoints/openai/chat_stream_workers.go b/core/http/endpoints/openai/chat_stream_workers.go
+index 839f406..4032628 100644
+--- a/core/http/endpoints/openai/chat_stream_workers.go
++++ b/core/http/endpoints/openai/chat_stream_workers.go
+@@ -8,7 +8,6 @@ import (
+ 	"github.com/mudler/LocalAI/core/schema"
+ 	"github.com/mudler/LocalAI/pkg/functions"
+ 	pb "github.com/mudler/LocalAI/pkg/grpc/proto"
+-	"github.com/mudler/LocalAI/pkg/model"
+ 	reason "github.com/mudler/LocalAI/pkg/reasoning"
+ 	"github.com/mudler/xlog"
+ )
+@@ -132,9 +131,7 @@ func processStream(
+ 	s string,
+ 	req *schema.OpenAIRequest,
+ 	cfg *config.ModelConfig,
+-	cl *config.ModelConfigLoader,
+-	startupOptions *config.ApplicationConfig,
+-	loader *model.ModelLoader,
++	engine *ChatEngine,
+ 	responses chan schema.OpenAIResponse,
+ 	id string,
+ 	created int,
+@@ -159,7 +156,7 @@ func processStream(
+ 	// straight into the OpenAI `content` field.
+ 	preferAutoparser := false
+ 
+-	_, finalUsage, _, err := ComputeChoices(req, s, cfg, cl, startupOptions, loader, func(s string, c *[]schema.Choice) {}, func(s string, tokenUsage backend.TokenUsage) bool {
++	_, finalUsage, _, err := ComputeChoices(req, s, cfg, engine.ModelConfigLoader, engine.ApplicationConfig, engine.ModelLoader, func(s string, c *[]schema.Choice) {}, func(s string, tokenUsage backend.TokenUsage) bool {
+ 		var reasoningDelta, contentDelta string
+ 
+ 		// Always keep the Go-side extractor in sync with raw tokens so it
+@@ -232,9 +229,7 @@ func processStreamWithTools(
+ 	prompt string,
+ 	req *schema.OpenAIRequest,
+ 	cfg *config.ModelConfig,
+-	cl *config.ModelConfigLoader,
+-	startupOptions *config.ApplicationConfig,
+-	loader *model.ModelLoader,
++	engine *ChatEngine,
+ 	responses chan schema.OpenAIResponse,
+ 	id string,
+ 	created int,
+@@ -271,7 +266,7 @@ func processStreamWithTools(
+ 	// X-LocalAI-Node attribution is handled by middleware.ExposeNodeHeader
+ 	// at the wrapper layer; no in-band signalling from this worker.
+ 
+-	_, finalUsage, chatDeltas, err := ComputeChoices(req, prompt, cfg, cl, startupOptions, loader, func(s string, c *[]schema.Choice) {}, func(s string, usage backend.TokenUsage) bool {
++	_, finalUsage, chatDeltas, err := ComputeChoices(req, prompt, cfg, engine.ModelConfigLoader, engine.ApplicationConfig, engine.ModelLoader, func(s string, c *[]schema.Choice) {}, func(s string, usage backend.TokenUsage) bool {
+ 		result += s
+ 
+ 		// Track whether ChatDeltas from the C++ autoparser contain
 diff --git a/core/http/routes/ollama.go b/core/http/routes/ollama.go
 index 6e8d976..de39364 100644
 --- a/core/http/routes/ollama.go
