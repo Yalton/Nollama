@@ -1,5 +1,42 @@
+diff --git a/core/config/model_capabilities.go b/core/config/model_capabilities.go
+index 4398130..675d321 100644
+--- a/core/config/model_capabilities.go
++++ b/core/config/model_capabilities.go
+@@ -72,6 +72,14 @@ func (c *ModelConfig) VisionSupported() bool {
+ 	return false
+ }
+ 
++// GrammarSupported reports whether constrained output may be attempted for
++// this model. It is true unless an operator has declared otherwise, because a
++// backend's inability to apply a grammar is not something LocalAI can detect
++// without running a generation and failing.
++func (c *ModelConfig) GrammarSupported() bool {
++	return c.GrammarSupport == nil || *c.GrammarSupport
++}
++
+ // ToolSupported reports whether the model is wired up for tool / function
+ // calling. We look for any of the explicit knobs LocalAI uses to drive
+ // function-call extraction (regex match, response regex, grammar triggers, XML
+diff --git a/core/config/model_config.go b/core/config/model_config.go
+index 1cc7bc9..e005513 100644
+--- a/core/config/model_config.go
++++ b/core/config/model_config.go
+@@ -67,6 +67,13 @@ type ModelConfig struct {
+ 	// KnownInputModalities and KnownOutputModalities describe model-specific I/O
+ 	// that usecases alone cannot express, such as image- or audio-conditioned video.
+ 	KnownInputModalities  []string `yaml:"known_input_modalities,omitempty" json:"known_input_modalities,omitempty"`
++	// GrammarSupported lets an operator declare that a model's backend cannot
++	// apply a GBNF grammar. Some models fail every constrained-output request
++	// with an opaque backend error after a full generation attempt, which
++	// costs GPU time and tells the client nothing. Declaring it false turns
++	// those requests into an immediate, explicit refusal. Nil means supported,
++	// which is the case for every model that has not been shown otherwise.
++	GrammarSupport *bool `yaml:"grammar_supported,omitempty" json:"grammar_supported,omitempty"`
+ 	KnownOutputModalities []string `yaml:"known_output_modalities,omitempty" json:"known_output_modalities,omitempty"`
+ 	Pipeline              Pipeline `yaml:"pipeline,omitempty" json:"pipeline,omitempty"`
+ 
 diff --git a/core/http/endpoints/ollama/chat.go b/core/http/endpoints/ollama/chat.go
-index bddbabf..c38de26 100644
+index bddbabf..a9461e0 100644
 --- a/core/http/endpoints/ollama/chat.go
 +++ b/core/http/endpoints/ollama/chat.go
 @@ -11,11 +11,16 @@ import (
@@ -97,7 +134,7 @@ index bddbabf..c38de26 100644
 +// unsupported modality is the client's mistake and must not be reported as a
 +// server failure, which is how it surfaced before the shared preflight existed.
 +func ollamaChatError(c echo.Context, err error) error {
-+	if openaiEndpoint.IsUnsupportedModalityError(err) {
++	if openaiEndpoint.IsUnsupportedModalityError(err) || openaiEndpoint.IsConstrainedOutputError(err) {
 +		return ollamaError(c, 400, err.Error())
  	}
 +	xlog.Error("Ollama chat inference failed", "error", err)
@@ -2835,7 +2872,7 @@ index b13cf59..ef2c669 100644
  
  	Describe("ListModelsEndpoint", func() {
 diff --git a/core/http/endpoints/openai/chat.go b/core/http/endpoints/openai/chat.go
-index fcec189..87542dc 100644
+index fcec189..79fad87 100644
 --- a/core/http/endpoints/openai/chat.go
 +++ b/core/http/endpoints/openai/chat.go
 @@ -161,9 +161,12 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
@@ -2886,7 +2923,7 @@ index fcec189..87542dc 100644
  
 +		predInput, funcs, shouldUseFn, err := engine.Prepare(input, config)
 +		if err != nil {
-+			if IsUnsupportedModalityError(err) {
++			if IsUnsupportedModalityError(err) || IsConstrainedOutputError(err) {
 +				return echo.NewHTTPError(http.StatusBadRequest, err.Error())
 +			}
 +			return err
@@ -3300,10 +3337,10 @@ index fcec189..87542dc 100644
  				// If we have MCP tools and the model returned tool_calls, execute MCP tools
 diff --git a/core/http/endpoints/openai/chat_engine.go b/core/http/endpoints/openai/chat_engine.go
 new file mode 100644
-index 0000000..1946bd7
+index 0000000..8361930
 --- /dev/null
 +++ b/core/http/endpoints/openai/chat_engine.go
-@@ -0,0 +1,525 @@
+@@ -0,0 +1,562 @@
 +package openai
 +
 +import (
@@ -3349,6 +3386,27 @@ index 0000000..1946bd7
 +// rejection, so HTTP handlers can map it to 400 rather than 500.
 +func IsUnsupportedModalityError(err error) bool {
 +	var target *UnsupportedModalityError
++	return errors.As(err, &target)
++}
++
++// ConstrainedOutputError reports that a request asked for grammar-constrained
++// output from a model that cannot produce it. It exists because the backend's
++// own failure for this case is an opaque RPC error raised only after a full
++// generation attempt, which costs GPU time and tells the client nothing about
++// what to change.
++type ConstrainedOutputError struct {
++	Model string
++}
++
++func (e *ConstrainedOutputError) Error() string {
++	return fmt.Sprintf("model %q does not support constrained output "+
++		"(response_format, format, or grammar)", e.Model)
++}
++
++// IsConstrainedOutputError reports whether err is a constrained-output
++// refusal, so HTTP handlers can answer with a client error instead of a 500.
++func IsConstrainedOutputError(err error) bool {
++	var target *ConstrainedOutputError
 +	return errors.As(err, &target)
 +}
 +
@@ -3496,6 +3554,13 @@ index 0000000..1946bd7
 +		}
 +	}
 +
++	// Refuse a constrained request for a model declared unable to honor one,
++	// before any backend work. Checked after grammar selection so an operator's
++	// declaration only affects requests that actually carry a grammar.
++	if cfg.Grammar != "" && !cfg.GrammarSupported() {
++		return "", nil, false, &ConstrainedOutputError{Model: req.Model}
++	}
++
 +	// If we are using the tokenizer template, we don't need to process the
 +	// messages unless we are processing functions
 +	var prompt string
@@ -3584,6 +3649,15 @@ index 0000000..1946bd7
 +		},
 +	)
 +	if err != nil {
++		// A constrained request that fails in the backend is worth naming:
++		// the grammar is the one variable a client can drop, and the backend's
++		// own message does not mention it. The original error is preserved so
++		// a genuine infrastructure failure is still legible.
++		if cfg.Grammar != "" {
++			return ChatExecution{}, fmt.Errorf(
++				"constrained output failed for model %q; the backend may not support "+
++					"grammars for this model: %w", req.Model, err)
++		}
 +		return ChatExecution{}, err
 +	}
 +
@@ -3831,10 +3905,10 @@ index 0000000..1946bd7
 +}
 diff --git a/core/http/endpoints/openai/chat_engine_test.go b/core/http/endpoints/openai/chat_engine_test.go
 new file mode 100644
-index 0000000..ae54d06
+index 0000000..bed0611
 --- /dev/null
 +++ b/core/http/endpoints/openai/chat_engine_test.go
-@@ -0,0 +1,192 @@
+@@ -0,0 +1,250 @@
 +package openai
 +
 +import (
@@ -4025,6 +4099,64 @@ index 0000000..ae54d06
 +		Expect(choices).To(HaveLen(1))
 +		Expect(choices[0].Message.ToolCalls).To(BeEmpty())
 +		Expect(choices[0].Message.Content).To(HaveValue(Equal("hello")))
++	})
++})
++
++// Some backends cannot apply a GBNF grammar to a given model at all: the
++// request runs a full generation and fails with an opaque RPC error, costing
++// GPU time and telling the client nothing about what to change. An operator
++// who has established that can declare it, turning the request into an
++// immediate refusal that names the feature to drop.
++var _ = Describe("ChatEngine constrained output", func() {
++	newEngine := func() *ChatEngine {
++		return &ChatEngine{ApplicationConfig: &config.ApplicationConfig{}}
++	}
++
++	newConfig := func(grammarSupported *bool) *config.ModelConfig {
++		cfg := &config.ModelConfig{}
++		cfg.TemplateConfig.UseTokenizerTemplate = true
++		cfg.GrammarSupport = grammarSupported
++		return cfg
++	}
++
++	jsonRequest := func() *schema.OpenAIRequest {
++		return &schema.OpenAIRequest{
++			PredictionOptions: schema.PredictionOptions{
++				BasicModelRequest: schema.BasicModelRequest{Model: "gpt-oss:20b"},
++			},
++			ResponseFormat: map[string]any{"type": "json_object"},
++		}
++	}
++
++	It("refuses a constrained request for a model declared unable to honor one", func() {
++		unsupported := false
++		_, _, _, err := newEngine().Prepare(jsonRequest(), newConfig(&unsupported))
++		Expect(err).To(HaveOccurred())
++		Expect(IsConstrainedOutputError(err)).To(BeTrue())
++		Expect(err.Error()).To(ContainSubstring("does not support constrained output"))
++	})
++
++	It("allows an unconstrained request to the same model", func() {
++		unsupported := false
++		request := &schema.OpenAIRequest{
++			PredictionOptions: schema.PredictionOptions{
++				BasicModelRequest: schema.BasicModelRequest{Model: "gpt-oss:20b"},
++			},
++		}
++		_, _, _, err := newEngine().Prepare(request, newConfig(&unsupported))
++		Expect(err).NotTo(HaveOccurred(),
++			"only requests that actually carry a grammar are refused")
++	})
++
++	It("allows a constrained request when the operator has said nothing", func() {
++		_, _, _, err := newEngine().Prepare(jsonRequest(), newConfig(nil))
++		Expect(err).NotTo(HaveOccurred())
++	})
++
++	It("allows a constrained request when support is declared", func() {
++		supported := true
++		_, _, _, err := newEngine().Prepare(jsonRequest(), newConfig(&supported))
++		Expect(err).NotTo(HaveOccurred())
 +	})
 +})
 diff --git a/core/http/endpoints/openai/chat_stream_usage_test.go b/core/http/endpoints/openai/chat_stream_usage_test.go
