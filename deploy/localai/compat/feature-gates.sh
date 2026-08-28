@@ -87,7 +87,7 @@ record_result() {
 
 write_json_summary() {
   jq -Rn '
-    [inputs | split("\\t") |
+    [inputs | split("\t") |
       {
         gate: .[0], model: .[1], route: .[2], attempt: .[3], status: .[4],
         latency_ms: .[5], response_keys: .[6], vector_dimensions: .[7],
@@ -862,6 +862,21 @@ run_helper_regression_checks() {
   fi
   kill -TERM "$completed_pid" 2>/dev/null || :
   wait "$completed_pid" 2>/dev/null || :
+
+  local json_fixture="$tmp_root/self-test-summary.tsv" json_output="$tmp_root/self-test-summary.json"
+  printf 'gate\tmodel\troute\tattempt\tstatus\tlatency_ms\tresponse_keys\tvector_dimensions\ttoken_count\teffective_context\terror_class\n' > "$json_fixture"
+  printf 'embeddings\tself-test-model\t/api/embed\t1\tPASS\t1\tembeddings\t1024\t-\t-\t-\n' >> "$json_fixture"
+  tsv_summary="$json_fixture"
+  json_summary="$json_output"
+  write_json_summary
+  jq -e '
+    length == 1 and
+    .[0].gate == "embeddings" and
+    .[0].model == "self-test-model" and
+    .[0].route == "/api/embed" and
+    .[0].status == "PASS" and
+    .[0].vector_dimensions == "1024"
+  ' "$json_output" >/dev/null || return 1
 
   printf '%s\n' 'helper regression checks: PASS'
 }
