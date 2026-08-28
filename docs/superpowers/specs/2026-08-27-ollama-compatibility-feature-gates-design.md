@@ -118,12 +118,17 @@ The patched LocalAI container uses the existing staging resource policy:
 - `LOCALAI_MAX_CONCURRENT_BACKEND_REQUESTS=1`;
 - 12 runtime threads;
 - three-minute idle watchdog;
-- model directory mounted read-only;
+- `/opt/localai/compat-models` mounted read-only as the sole `/models` root;
+- every `parameters.model` and `mmproj` value is a safe relative filename
+  resolved beneath `/models`. Pinned LocalAI v4.9.0 rejects absolute paths and
+  parent traversal before checking whether a referenced file exists;
 - no authentication or automatic gallery/backend upgrades.
 
-The fresh artifacts and any matching vision projector are stored under a
-separate staging directory. They are not hard-linked into `/opt/ollama` and do
-not replace retained Ollama blobs.
+The immutable fresh artifacts and any matching vision projector remain under
+the separate `fresh-models` source directory and are exposed to the test
+container by same-filesystem hardlinks in `/opt/localai/compat-models`. This
+adds model-root directory entries without copying model data. They are not
+hard-linked into `/opt/ollama` and do not replace retained Ollama blobs.
 
 ## Implementation and verification units
 

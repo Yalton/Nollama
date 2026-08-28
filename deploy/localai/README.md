@@ -5,6 +5,19 @@ This directory stages LocalAI beside the existing Ollama service on `mlbox`
 staging service on loopback host port `11435` until the compatibility and
 performance gates pass.
 
+## Compatibility test (staging only)
+
+The test-only Docker Compose project is documented in the [compatibility
+feature-gate plan](../../docs/superpowers/plans/2026-08-27-ollama-compatibility-feature-gates.md)
+and uses the isolated `localai-compat` container with model files under
+`/opt/localai/compat-models`. The latest redacted result is in the
+[compatibility feature-gate result](../../docs/superpowers/results/2026-08-27-ollama-compatibility-feature-gates.md).
+
+That run passed discovery and all embedding contracts, but native Ollama tool
+and several capability/survival gates remain blocked. No cutover occurred:
+Ollama remains the active service on `11434`, and the compatibility container
+was stopped after testing.
+
 ## Image
 
 - Image: `localai/localai:latest-gpu-nvidia-cuda-12`
