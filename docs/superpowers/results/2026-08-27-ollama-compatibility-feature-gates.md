@@ -121,7 +121,7 @@ Production Ollama smoke passed before and after the compatibility probes. The
 following remained unchanged:
 
 - container `ollama-ollama-1` ID
-  `e79134e4fdfa5868bb6120d04acca3da242c6ab17a184069dda0adb8f8fcbc623`;
+  `e791e34fdfa5868bb6120d04acca3da242c6ab17a184069dda0adb8f8fcbc623`;
 - image `ollama/ollama:0.32.12`, ID
   `sha256:94daab080b53ed3fe1c2b765c1dc81a27b1ffa8eeb8bb1ee047c0564cb8a23f1`;
 - start time `2026-08-28T00:37:16.227996118Z`, restart count `0`;
