@@ -979,7 +979,7 @@ gate_metadata() {
 }
 
 gate_generate() {
-  local model mode payload response passed fixtures_dir="$tmp_root/vision-fixtures"
+  local model mode payload response passed payload_json fixtures_dir="$tmp_root/vision-fixtures"
   for model in 'qwen3.6:27b' 'gpt-oss:20b'; do
     for mode in plain system stream json schema; do
       payload="$tmp_root/generate-$mode-${model//:/-}.json"
@@ -1008,6 +1008,37 @@ gate_generate() {
       fi
     done
   done
+
+  # A field this server cannot honor must be refused by name, not accepted and
+  # ignored: an ignored field returns a response that looks correct while
+  # answering a different question.
+  local field
+  while IFS='|' read -r field payload_json; do
+    [[ -n $field ]] || continue
+    payload="$tmp_root/generate-reject-$field.json"
+    response="$tmp_root/generate-reject-$field-response.json"
+    printf '%s\n' "$payload_json" > "$payload"
+    if request_expect_4xx POST /api/generate "$payload" "$response" \
+      && jq -e --arg field "$field" '.error | test($field)' "$response" >/dev/null; then
+      record_body_result generate 'qwen3.6:27b' /api/generate "reject_$field" PASS "$response" - - - -
+    else
+      record_body_result generate 'qwen3.6:27b' /api/generate "reject_$field" BLOCKED "$response" - - - "$(error_class "$response")"
+    fi
+  done <<'REJECTS'
+context|{"model":"qwen3.6:27b","stream":false,"prompt":"continue","context":[1,2,3]}
+suffix|{"model":"qwen3.6:27b","stream":false,"prompt":"def f(","suffix":"    return x"}
+template|{"model":"qwen3.6:27b","stream":false,"prompt":"hi","template":"{{ .Prompt }}"}
+REJECTS
+
+  # A stated retention window must be accepted, not rejected as unparseable.
+  payload="$tmp_root/generate-keepalive.json"
+  response="$tmp_root/generate-keepalive-response.json"
+  printf '%s\n' '{"model":"qwen3.6:27b","stream":false,"think":false,"keep_alive":"5m","prompt":"Reply with the single word OK."}' > "$payload"
+  if request_expect_2xx POST /api/generate "$payload" "$response" && assert_generate_completion "$response"; then
+    record_body_result generate 'qwen3.6:27b' /api/generate keep_alive_window PASS "$response" - - - -
+  else
+    record_body_result generate 'qwen3.6:27b' /api/generate keep_alive_window BLOCKED "$response" - - - "$(error_class "$response")"
+  fi
 
   # Vision on /api/generate uses the request-level images array rather than a
   # message, so it is a distinct path from /api/chat and needs its own row.
