@@ -155,7 +155,12 @@ error_class() {
   local body=$1
   if jq -e '(.error // .message // "" | tostring | test("image|vision|modality"; "i"))' "$body" >/dev/null 2>&1; then
     printf '%s' 'unsupported_modality'
-  elif jq -e '(.error // .message // "" | tostring | test("oom|out of memory|cuda|allocation|kv"; "i"))' "$body" >/dev/null 2>&1; then
+  elif jq -e '(.error // .message // "" | tostring | test("oom|out of memory|cuda|allocation|kv|cooldown"; "i"))' "$body" >/dev/null 2>&1; then
+    # "cooldown" belongs here: after a failed load the server refuses further
+    # loads of that model for a few seconds, so one VRAM exhaustion turns every
+    # later row into a fast failure. Classifying those as server_error made a
+    # single environmental OOM read as dozens of independent contract
+    # failures, which is the opposite of what the ledger is for.
     printf '%s' 'resource_exhausted'
   elif [[ $HTTP_STATUS == 000 ]]; then
     printf '%s' 'transport_failure'
@@ -1037,6 +1042,13 @@ run_helper_regression_checks() {
   fi
   printf '%s\n' '{"message":{"content":"It is clear in Madison."}}' > "$clean_body"
   assert_no_tool_markup "$clean_body" || return 1
+
+  # A load cooldown is resource exhaustion cascading, not a contract failure.
+  local cooldown_body="$tmp_root/self-test-cooldown.json"
+  printf '%s\n' '{"error":"model load is in cooldown after a recent failure; retry after 2s"}' > "$cooldown_body"
+  HTTP_STATUS=500
+  [[ $(error_class "$cooldown_body") == resource_exhausted ]] || return 1
+  HTTP_STATUS=000
 
   printf '%s\n' \
     '{"model":"m","message":{"role":"assistant","content":""},"done":false}' \
