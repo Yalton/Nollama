@@ -283,9 +283,8 @@ Run docker compose --env-file <image-env> -f deploy/localai/compat/docker-compos
 Run:
 
 ~~~bash
-for script in deploy/localai/compat/build-patched-image.sh deploy/localai/compat/start-compat.sh; do
-  bash -n "$script"
-done
+bash -n deploy/localai/compat/build-patched-image.sh \
+  && bash -n deploy/localai/compat/start-compat.sh
 docker compose --env-file /tmp/localai-compat-image.env \
   -f deploy/localai/compat/docker-compose.yml config >/tmp/localai-compat-compose.config
 rg -n '11435|MAX_ACTIVE_BACKENDS|MAX_CONCURRENT_BACKEND_REQUESTS|ollama-api-root-endpoint' \
