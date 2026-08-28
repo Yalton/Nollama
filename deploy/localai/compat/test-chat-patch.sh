@@ -16,6 +16,9 @@ readonly SOURCE_COMMIT="f7ad3f70eb5d8a0ddf80e08557f0d7df28cf032e"
 readonly FOCUSED_PACKAGES=(
   ./core/http/endpoints/ollama
   ./core/http/endpoints/openai
+  # The patch gives the watchdog per-model idle windows, so its package is
+  # part of the focused surface too.
+  ./pkg/model
 )
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"

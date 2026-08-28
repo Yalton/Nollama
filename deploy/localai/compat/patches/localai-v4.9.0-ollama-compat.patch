@@ -2111,10 +2111,10 @@ index 3eece8e..dbd3df7 100644
 \ No newline at end of file
 diff --git a/core/http/endpoints/ollama/keepalive.go b/core/http/endpoints/ollama/keepalive.go
 new file mode 100644
-index 0000000..af82dd2
+index 0000000..9d0706c
 --- /dev/null
 +++ b/core/http/endpoints/ollama/keepalive.go
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,144 @@
 +package ollama
 +
 +import (
@@ -2138,10 +2138,25 @@ index 0000000..af82dd2
 +	keepAliveUnspecified keepAliveDirective = iota
 +	// keepAliveUnloadNow means keep_alive was zero: free the model now.
 +	keepAliveUnloadNow
-+	// keepAliveRetain means keep the model resident. A negative value asks for
-+	// this indefinitely; a positive one asks for a specific window.
++	// keepAliveRetain means keep the model resident indefinitely, which is
++	// what a negative keep_alive asks for.
 +	keepAliveRetain
++	// keepAliveRetainFor means keep the model resident for a stated window.
++	keepAliveRetainFor
 +)
++
++// retainIndefinitely is the window used for a negative keep_alive. The
++// watchdog evicts on an idle window rather than supporting "never", so this
++// is a window no idle period will reach in practice. It is a deliberate
++// approximation of Ollama's "keep forever" and is documented as such.
++const retainIndefinitely = 365 * 24 * time.Hour
++
++// keepAlive is a parsed keep_alive: what to do, and for how long when the
++// directive carries a window.
++type keepAlive struct {
++	directive keepAliveDirective
++	window    time.Duration
++}
 +
 +// requiresUnload reports whether the directive asks for immediate eviction.
 +func (d keepAliveDirective) requiresUnload() bool {
@@ -2151,15 +2166,14 @@ index 0000000..af82dd2
 +// parseOllamaKeepAlive interprets Ollama's keep_alive, which clients send as a
 +// duration string ("5m"), a bare number of seconds (300), or zero to unload.
 +//
-+// A positive window is honored as "retain" rather than as a per-request TTL:
-+// this server has one idle policy for all models, so it can keep a model
-+// resident but cannot promise to drop it at exactly the requested moment.
-+// Zero is honored exactly, because "free the GPU now" is the behaviour clients
-+// actually depend on and the one that previously did nothing at all.
-+func parseOllamaKeepAlive(value any) (keepAliveDirective, error) {
++// A positive value becomes that model's idle window, so a client asking to
++// keep a model for five minutes gets five minutes rather than the server-wide
++// default. Zero unloads immediately. A negative value asks to keep the model
++// indefinitely.
++func parseOllamaKeepAlive(value any) (keepAlive, error) {
 +	switch typed := value.(type) {
 +	case nil:
-+		return keepAliveUnspecified, nil
++		return keepAlive{directive: keepAliveUnspecified}, nil
 +	case int:
 +		return keepAliveFromSeconds(float64(typed)), nil
 +	case int64:
@@ -2169,93 +2183,137 @@ index 0000000..af82dd2
 +	case json.Number:
 +		seconds, err := typed.Float64()
 +		if err != nil {
-+			return keepAliveUnspecified, fmt.Errorf("keep_alive: %w", err)
++			return keepAlive{}, fmt.Errorf("keep_alive: %w", err)
 +		}
 +		return keepAliveFromSeconds(seconds), nil
 +	case string:
 +		text := strings.TrimSpace(typed)
 +		if text == "" {
-+			return keepAliveUnspecified, nil
++			return keepAlive{directive: keepAliveUnspecified}, nil
 +		}
 +		if seconds, err := strconv.ParseFloat(text, 64); err == nil {
 +			return keepAliveFromSeconds(seconds), nil
 +		}
 +		duration, err := time.ParseDuration(text)
 +		if err != nil {
-+			return keepAliveUnspecified, fmt.Errorf(
++			return keepAlive{}, fmt.Errorf(
 +				"keep_alive: expected a duration such as \"5m\", seconds, or 0, got %q", text)
 +		}
 +		return keepAliveFromSeconds(duration.Seconds()), nil
 +	default:
-+		return keepAliveUnspecified, fmt.Errorf(
++		return keepAlive{}, fmt.Errorf(
 +			"keep_alive: expected a duration string or a number, got %T", value)
 +	}
 +}
 +
-+func keepAliveFromSeconds(seconds float64) keepAliveDirective {
-+	if seconds == 0 {
-+		return keepAliveUnloadNow
++func keepAliveFromSeconds(seconds float64) keepAlive {
++	switch {
++	case seconds == 0:
++		return keepAlive{directive: keepAliveUnloadNow}
++	case seconds < 0:
++		return keepAlive{directive: keepAliveRetain, window: retainIndefinitely}
++	default:
++		return keepAlive{
++			directive: keepAliveRetainFor,
++			window:    time.Duration(seconds * float64(time.Second)),
++		}
 +	}
-+	return keepAliveRetain
 +}
 +
-+// applyOllamaKeepAlive evicts the model when the request asked for it. It runs
-+// after the response is complete, so a failure to unload cannot affect what
-+// the client already received; it is logged and otherwise ignored.
-+func applyOllamaKeepAlive(directive keepAliveDirective, ml *model.ModelLoader, modelName string) {
-+	if !directive.requiresUnload() || ml == nil || modelName == "" {
++// applyOllamaKeepAlive acts on the request's retention choice once the
++// response is complete, so neither an eviction nor a failure to evict can
++// affect what the client already received.
++//
++// An unspecified keep_alive clears any window a previous request set, which
++// matches Ollama: each request states the model's retention, and a request
++// that states nothing falls back to the server default.
++func applyOllamaKeepAlive(directive keepAlive, ml *model.ModelLoader, modelName string) {
++	if ml == nil || modelName == "" {
 +		return
 +	}
-+	if err := ml.ShutdownModel(modelName); err != nil {
-+		xlog.Error("Ollama keep_alive unload failed", "model", modelName, "error", err)
-+		return
++
++	watchdog := ml.GetWatchDog()
++
++	switch directive.directive {
++	case keepAliveUnloadNow:
++		if watchdog != nil {
++			watchdog.ClearModelIdleTimeout(modelName)
++		}
++		if err := ml.ShutdownModel(modelName); err != nil {
++			xlog.Error("Ollama keep_alive unload failed", "model", modelName, "error", err)
++			return
++		}
++		xlog.Debug("Ollama keep_alive unloaded model", "model", modelName)
++	case keepAliveRetain, keepAliveRetainFor:
++		if watchdog == nil {
++			// Without an idle watchdog there is no window to set; the model
++			// stays loaded under whatever policy the server does have.
++			return
++		}
++		watchdog.SetModelIdleTimeout(modelName, directive.window)
++		xlog.Debug("Ollama keep_alive set retention window",
++			"model", modelName, "window", directive.window)
++	case keepAliveUnspecified:
++		if watchdog != nil {
++			watchdog.ClearModelIdleTimeout(modelName)
++		}
 +	}
-+	xlog.Debug("Ollama keep_alive unloaded model", "model", modelName)
 +}
 diff --git a/core/http/endpoints/ollama/keepalive_test.go b/core/http/endpoints/ollama/keepalive_test.go
 new file mode 100644
-index 0000000..1b71b77
+index 0000000..bd488e6
 --- /dev/null
 +++ b/core/http/endpoints/ollama/keepalive_test.go
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,66 @@
 +package ollama
 +
 +import (
++	"time"
++
 +	. "github.com/onsi/ginkgo/v2"
 +	. "github.com/onsi/gomega"
 +)
 +
 +// keep_alive was accepted by every Ollama client and read by nothing here, so
-+// "unload this model now" silently kept the GPU occupied. These specs pin the
-+// parsing; the handlers act on the directive it returns.
++// "unload this model now" silently kept the GPU occupied, and a stated
++// retention window was ignored in favour of the server-wide idle policy.
 +var _ = Describe("Ollama keep_alive", func() {
 +	It("treats an absent value as unspecified", func() {
-+		directive, err := parseOllamaKeepAlive(nil)
++		parsed, err := parseOllamaKeepAlive(nil)
 +		Expect(err).NotTo(HaveOccurred())
-+		Expect(directive).To(Equal(keepAliveUnspecified))
++		Expect(parsed.directive).To(Equal(keepAliveUnspecified))
 +	})
 +
 +	It("treats zero as unload now, as a number or a duration string", func() {
 +		for _, value := range []any{0, 0.0, "0", "0s", "0m"} {
-+			directive, err := parseOllamaKeepAlive(value)
++			parsed, err := parseOllamaKeepAlive(value)
 +			Expect(err).NotTo(HaveOccurred(), "value %v", value)
-+			Expect(directive).To(Equal(keepAliveUnloadNow), "value %v", value)
++			Expect(parsed.directive).To(Equal(keepAliveUnloadNow), "value %v", value)
 +		}
 +	})
 +
 +	It("treats a negative value as retain indefinitely", func() {
 +		for _, value := range []any{-1, -1.0, "-1", "-1m"} {
-+			directive, err := parseOllamaKeepAlive(value)
++			parsed, err := parseOllamaKeepAlive(value)
 +			Expect(err).NotTo(HaveOccurred(), "value %v", value)
-+			Expect(directive).To(Equal(keepAliveRetain), "value %v", value)
++			Expect(parsed.directive).To(Equal(keepAliveRetain), "value %v", value)
++			Expect(parsed.window).To(Equal(retainIndefinitely), "value %v", value)
 +		}
 +	})
 +
-+	It("treats a positive value as retain", func() {
-+		for _, value := range []any{300, 300.0, "5m", "30s", "1h"} {
-+			directive, err := parseOllamaKeepAlive(value)
++	It("turns a positive value into that model's retention window", func() {
++		for value, expected := range map[any]time.Duration{
++			300:   5 * time.Minute,
++			300.0: 5 * time.Minute,
++			"5m":  5 * time.Minute,
++			"30s": 30 * time.Second,
++			"1h":  time.Hour,
++			"120": 2 * time.Minute,
++		} {
++			parsed, err := parseOllamaKeepAlive(value)
 +			Expect(err).NotTo(HaveOccurred(), "value %v", value)
-+			Expect(directive).To(Equal(keepAliveRetain), "value %v", value)
++			Expect(parsed.directive).To(Equal(keepAliveRetainFor), "value %v", value)
++			Expect(parsed.window).To(Equal(expected), "value %v", value)
 +		}
 +	})
 +
@@ -2266,15 +2324,10 @@ index 0000000..1b71b77
 +		}
 +	})
 +
-+	It("accepts a bare number string as seconds", func() {
-+		directive, err := parseOllamaKeepAlive("120")
-+		Expect(err).NotTo(HaveOccurred())
-+		Expect(directive).To(Equal(keepAliveRetain))
-+	})
-+
 +	It("reports only the zero directive as requiring an unload", func() {
 +		Expect(keepAliveUnloadNow.requiresUnload()).To(BeTrue())
 +		Expect(keepAliveRetain.requiresUnload()).To(BeFalse())
++		Expect(keepAliveRetainFor.requiresUnload()).To(BeFalse())
 +		Expect(keepAliveUnspecified.requiresUnload()).To(BeFalse())
 +	})
 +})
@@ -4950,3 +5003,162 @@ index 8e43091..6fdedb8 100644
 +		Expect(req.Prompt).To(Equal("Z"))
  	})
  })
+diff --git a/pkg/model/watchdog.go b/pkg/model/watchdog.go
+index 3a60466..f9ef922 100644
+--- a/pkg/model/watchdog.go
++++ b/pkg/model/watchdog.go
+@@ -37,6 +37,10 @@ type WatchDog struct {
+ 	timeout, idletimeout time.Duration
+ 	addressMap           map[string]*process.Process
+ 	addressModelMap      map[string]string
++	// modelIdleTimeouts overrides idletimeout for a single model, so a client
++	// can ask for its own retention window without changing the server-wide
++	// policy for every other model.
++	modelIdleTimeouts map[string]time.Duration
+ 	pm                   ProcessManager
+ 	stop                 chan bool
+ 	done                 chan bool // Signals when Run() has completely shut down
+@@ -105,6 +109,7 @@ func NewWatchDog(opts ...WatchDogOption) *WatchDog {
+ 		idleCheck:                o.idleCheck,
+ 		lruLimit:                 o.lruLimit,
+ 		addressModelMap:          make(map[string]string),
++		modelIdleTimeouts:        make(map[string]time.Duration),
+ 		pinnedModels:             make(map[string]bool),
+ 		modelGroups:              make(map[string][]string),
+ 		stop:                     make(chan bool, 1),
+@@ -238,6 +243,37 @@ func (wd *WatchDog) WaitDone() {
+ 	<-wd.done
+ }
+ 
++// SetModelIdleTimeout gives one model its own idle window. A zero or negative
++// timeout is ignored: unloading now is a separate operation, and a
++// non-positive window here would evict the model on the next tick.
++func (wd *WatchDog) SetModelIdleTimeout(model string, timeout time.Duration) {
++	if model == "" || timeout <= 0 {
++		return
++	}
++	wd.Lock()
++	defer wd.Unlock()
++	wd.modelIdleTimeouts[model] = timeout
++}
++
++// ClearModelIdleTimeout returns a model to the server-wide idle policy.
++func (wd *WatchDog) ClearModelIdleTimeout(model string) {
++	if model == "" {
++		return
++	}
++	wd.Lock()
++	defer wd.Unlock()
++	delete(wd.modelIdleTimeouts, model)
++}
++
++// idleTimeoutForModel resolves the window that applies to a model. Callers
++// must hold the lock.
++func (wd *WatchDog) idleTimeoutForModel(model string) time.Duration {
++	if override, exists := wd.modelIdleTimeouts[model]; exists {
++		return override
++	}
++	return wd.idletimeout
++}
++
+ func (wd *WatchDog) AddAddressModelMap(address string, model string) {
+ 	wd.Lock()
+ 	defer wd.Unlock()
+@@ -716,20 +752,30 @@ func (wd *WatchDog) checkIdle() {
+ 	var modelsToShutdown []string
+ 	for address, t := range wd.idleTime {
+ 		xlog.Debug("[WatchDog] idle connection", "address", address)
+-		if time.Since(t) > wd.idletimeout {
+-			model, ok := wd.addressModelMap[address]
+-			if ok {
+-				if wd.pinnedModels[model] {
+-					xlog.Debug("[WatchDog] Skipping idle eviction for pinned model", "model", model)
+-					continue
+-				}
+-				xlog.Warn("[WatchDog] Address is idle for too long, killing it", "address", address)
+-				modelsToShutdown = append(modelsToShutdown, model)
+-			} else {
+-				xlog.Warn("[WatchDog] Address unresolvable", "address", address)
++
++		// The model is resolved before the comparison because the window is
++		// per-model: a client can ask for its own retention via keep_alive.
++		model, ok := wd.addressModelMap[address]
++		timeout := wd.idletimeout
++		if ok {
++			timeout = wd.idleTimeoutForModel(model)
++		}
++
++		if time.Since(t) <= timeout {
++			continue
++		}
++
++		if ok {
++			if wd.pinnedModels[model] {
++				xlog.Debug("[WatchDog] Skipping idle eviction for pinned model", "model", model)
++				continue
+ 			}
+-			wd.untrack(address)
++			xlog.Warn("[WatchDog] Address is idle for too long, killing it", "address", address, "timeout", timeout)
++			modelsToShutdown = append(modelsToShutdown, model)
++		} else {
++			xlog.Warn("[WatchDog] Address unresolvable", "address", address)
+ 		}
++		wd.untrack(address)
+ 	}
+ 	wd.Unlock()
+ 
+diff --git a/pkg/model/watchdog_model_idle_test.go b/pkg/model/watchdog_model_idle_test.go
+new file mode 100644
+index 0000000..7336e5e
+--- /dev/null
++++ b/pkg/model/watchdog_model_idle_test.go
+@@ -0,0 +1,49 @@
++package model
++
++import (
++	"testing"
++	"time"
++)
++
++// A per-model idle window lets a client state its own retention through
++// keep_alive without changing the server-wide policy for every other model.
++func TestModelIdleTimeoutOverride(t *testing.T) {
++	wd := &WatchDog{
++		idletimeout:       3 * time.Minute,
++		modelIdleTimeouts: map[string]time.Duration{},
++	}
++
++	if got := wd.idleTimeoutForModel("qwen"); got != 3*time.Minute {
++		t.Fatalf("unset model must use the server default, got %s", got)
++	}
++
++	wd.SetModelIdleTimeout("qwen", 30*time.Second)
++	if got := wd.idleTimeoutForModel("qwen"); got != 30*time.Second {
++		t.Fatalf("override not applied, got %s", got)
++	}
++	if got := wd.idleTimeoutForModel("other"); got != 3*time.Minute {
++		t.Fatalf("override leaked to another model, got %s", got)
++	}
++
++	wd.ClearModelIdleTimeout("qwen")
++	if got := wd.idleTimeoutForModel("qwen"); got != 3*time.Minute {
++		t.Fatalf("clearing must restore the server default, got %s", got)
++	}
++}
++
++// A non-positive window would evict on the next tick. Unloading now is a
++// separate operation, so such a value must not be recorded as a window.
++func TestModelIdleTimeoutRejectsNonPositive(t *testing.T) {
++	wd := &WatchDog{
++		idletimeout:       3 * time.Minute,
++		modelIdleTimeouts: map[string]time.Duration{},
++	}
++
++	wd.SetModelIdleTimeout("qwen", 0)
++	wd.SetModelIdleTimeout("qwen", -time.Second)
++	wd.SetModelIdleTimeout("", time.Minute)
++
++	if len(wd.modelIdleTimeouts) != 0 {
++		t.Fatalf("expected no windows recorded, got %v", wd.modelIdleTimeouts)
++	}
++}
