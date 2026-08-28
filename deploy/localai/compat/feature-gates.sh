@@ -760,6 +760,130 @@ FIXTURES
   fi
 }
 
+write_generate_payload() {
+  local model=$1 mode=$2 output=$3
+  case $mode in
+    plain)
+      jq -n --arg model "$model" '
+        {model:$model,stream:false,think:false,options:{temperature:0},prompt:"Reply with the single word OK."}
+      ' > "$output"
+      ;;
+    stream)
+      jq -n --arg model "$model" '
+        {model:$model,stream:true,think:false,options:{temperature:0},prompt:"Reply with the single word OK."}
+      ' > "$output"
+      ;;
+    json)
+      jq -n --arg model "$model" --arg instruction 'Return exactly {"answer":"OK","count":42}.' '
+        {model:$model,stream:false,think:false,format:"json",options:{temperature:0},prompt:$instruction}
+      ' > "$output"
+      ;;
+    schema)
+      jq -n --arg model "$model" --argjson schema "$structured_schema" '
+        {model:$model,stream:false,think:false,format:$schema,options:{temperature:0},prompt:"Return the required JSON object."}
+      ' > "$output"
+      ;;
+    system)
+      jq -n --arg model "$model" '
+        {model:$model,stream:false,think:false,options:{temperature:0},system:"Answer with one word only.",prompt:"Reply with the single word OK."}
+      ' > "$output"
+      ;;
+  esac
+}
+
+write_generate_vision_payload() {
+  local model=$1 image=$2 prompt=$3 output=$4
+  jq -n --arg model "$model" --arg prompt "$prompt" \
+    --arg image "$(image_data_uri "$image" | sed 's#^data:image/png;base64,##')" '
+    {model:$model,stream:false,think:false,options:{temperature:0},prompt:$prompt,images:[$image]}
+  ' > "$output"
+}
+
+assert_generate_completion() {
+  local body=$1
+  jq -e '.done == true and (.response | type == "string" and length > 0)' "$body" >/dev/null
+}
+
+assert_generate_structured() {
+  local body=$1
+  jq -e '
+    (.response | fromjson?) as $value |
+    ($value | type == "object" and (keys == ["answer", "count"]) and .answer == "OK"
+      and (.count | type == "number" and floor == . and . == 42))
+  ' "$body" >/dev/null
+}
+
+assert_generate_stream() {
+  local body=$1
+  [[ -s $body ]] || return 1
+  grep -q '^data:' "$body" && return 1
+  jq -e . "$body" >/dev/null 2>&1 || return 1
+  tail -n 1 "$body" | jq -e '.done == true and .done_reason == "stop"' >/dev/null || return 1
+  jq -s -e '[.[] | .response // ""] | join("") | length > 0' "$body" >/dev/null
+}
+
+assert_generate_vision_answer() {
+  local body=$1
+  jq -e '(.response | ascii_downcase | test("red"))' "$body" >/dev/null
+}
+
+# /api/generate had no gate coverage at all, which is why it kept the defect
+# /api/chat was fixed for: format was declared and never read, and there was no
+# image support. Every row here is a contract /api/chat already has to meet.
+gate_generate() {
+  local model mode payload response passed fixtures_dir="$tmp_root/vision-fixtures"
+  for model in 'qwen3.6:27b' 'gpt-oss:20b'; do
+    for mode in plain system stream json schema; do
+      payload="$tmp_root/generate-$mode-${model//:/-}.json"
+      response="$tmp_root/generate-$mode-${model//:/-}-response.txt"
+      write_generate_payload "$model" "$mode" "$payload"
+
+      passed=0
+      if request_expect_2xx POST /api/generate "$payload" "$response"; then
+        case $mode in
+          stream)
+            assert_generate_stream "$response" && passed=1
+            ;;
+          json|schema)
+            assert_no_tool_markup "$response" && assert_generate_structured "$response" && passed=1
+            ;;
+          *)
+            assert_no_tool_markup "$response" && assert_generate_completion "$response" && passed=1
+            ;;
+        esac
+      fi
+
+      if (( passed == 1 )); then
+        record_body_result generate "$model" /api/generate "$mode" PASS "$response" - - - -
+      else
+        record_body_result generate "$model" /api/generate "$mode" BLOCKED "$response" - - - "$(error_class "$response")"
+      fi
+    done
+  done
+
+  # Vision on /api/generate uses the request-level images array rather than a
+  # message, so it is a distinct path from /api/chat and needs its own row.
+  [[ -d $fixtures_dir ]] || "$script_dir/make-vision-fixtures.sh" "$fixtures_dir"
+
+  payload="$tmp_root/generate-vision-qwen.json"
+  response="$tmp_root/generate-vision-qwen-response.json"
+  write_generate_vision_payload 'qwen3.6:27b' "$fixtures_dir/color-red.png" 'Identify the dominant color.' "$payload"
+  if request_expect_2xx POST /api/generate "$payload" "$response" && assert_generate_vision_answer "$response"; then
+    record_body_result generate 'qwen3.6:27b' /api/generate vision PASS "$response" - - - -
+  else
+    record_body_result generate 'qwen3.6:27b' /api/generate vision BLOCKED "$response" - - - "$(error_class "$response")"
+  fi
+
+  payload="$tmp_root/generate-vision-negative.json"
+  response="$tmp_root/generate-vision-negative-response.json"
+  write_generate_vision_payload 'gpt-oss:20b' "$fixtures_dir/color-red.png" 'Identify the dominant color.' "$payload"
+  if request_expect_4xx POST /api/generate "$payload" "$response" && [[ $(error_class "$response") == unsupported_modality ]]; then
+    record_body_result vision_negative 'gpt-oss:20b' /api/generate 1 PASS "$response" - - - unsupported_modality
+  else
+    record_body_result vision_negative 'gpt-oss:20b' /api/generate 1 BLOCKED "$response" - - - "$(error_class "$response")"
+  fi
+}
+
 gate_contexts() {
   local model tier_name
   for model in 'qwen3.6:27b' 'gpt-oss:20b'; do
@@ -1084,6 +1208,7 @@ gate_show_and_aliases
 gate_tools
 gate_structured_output
 gate_vision
+gate_generate
 gate_contexts
 gate_discovery_and_survival
 finish
