@@ -2989,10 +2989,10 @@ index b13cf59..ef2c669 100644
  	Describe("ListModelsEndpoint", func() {
 diff --git a/core/http/endpoints/ollama/pull.go b/core/http/endpoints/ollama/pull.go
 new file mode 100644
-index 0000000..de751a8
+index 0000000..7028ec0
 --- /dev/null
 +++ b/core/http/endpoints/ollama/pull.go
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,230 @@
 +package ollama
 +
 +import (
@@ -3001,6 +3001,7 @@ index 0000000..de751a8
 +	"os"
 +	"path/filepath"
 +	"strings"
++	"time"
 +
 +	"github.com/labstack/echo/v4"
 +	"github.com/mudler/LocalAI/core/config"
@@ -3018,6 +3019,11 @@ index 0000000..de751a8
 +	// who provisions models deliberately should not have that turned on
 +	// behind their back, so the route stays refused until they enable it.
 +	ollamaPullEnvVar = "LOCALAI_OLLAMA_ENABLE_PULL"
++
++	// pullProgressInterval is how often download progress reaches the client.
++	// Often enough for a bar to move, rare enough that a multi-gigabyte model
++	// does not produce tens of thousands of lines.
++	pullProgressInterval = 250 * time.Millisecond
 +)
 +
 +// ollamaPullEnabled reports whether the operator has opted in. Anything other
@@ -3195,7 +3201,11 @@ index 0000000..de751a8
 +		Status: status, Digest: layer.Digest, Total: layer.Size,
 +	})
 +
++	throttle := newProgressThrottle(pullProgressInterval)
 +	return client.DownloadBlob(ctx, reference, layer, destination, func(completed int64) {
++		if !throttle.Allow(completed, layer.Size) {
++			return
++		}
 +		emit(schema.OllamaPullProgress{
 +			Status:    status,
 +			Digest:    layer.Digest,
@@ -3215,10 +3225,10 @@ index 0000000..de751a8
 +}
 diff --git a/core/http/endpoints/ollama/pull_test.go b/core/http/endpoints/ollama/pull_test.go
 new file mode 100644
-index 0000000..9ce247c
+index 0000000..45e5067
 --- /dev/null
 +++ b/core/http/endpoints/ollama/pull_test.go
-@@ -0,0 +1,342 @@
+@@ -0,0 +1,377 @@
 +package ollama
 +
 +import (
@@ -3231,6 +3241,7 @@ index 0000000..9ce247c
 +	"os"
 +	"path/filepath"
 +	"strings"
++	"time"
 +
 +	"github.com/mudler/LocalAI/core/config"
 +	"github.com/mudler/LocalAI/core/schema"
@@ -3561,12 +3572,46 @@ index 0000000..9ce247c
 +			To(ContainSubstring("/api/pull is not supported"))
 +	})
 +})
++
++// Reporting every read of the HTTP body produced roughly eighty thousand
++// progress lines for a single 1.3 GB model against the real registry.
++var _ = Describe("Ollama pull progress throttling", func() {
++	It("emits at most once per interval while downloading", func() {
++		clock := time.Unix(0, 0)
++		throttle := &progressThrottle{interval: 250 * time.Millisecond, now: func() time.Time { return clock }}
++
++		Expect(throttle.Allow(1, 1000)).To(BeTrue(), "the first update establishes the bar")
++		Expect(throttle.Allow(2, 1000)).To(BeFalse())
++		Expect(throttle.Allow(3, 1000)).To(BeFalse())
++
++		clock = clock.Add(250 * time.Millisecond)
++		Expect(throttle.Allow(4, 1000)).To(BeTrue())
++		Expect(throttle.Allow(5, 1000)).To(BeFalse())
++	})
++
++	It("always emits the final update so the bar reaches completion", func() {
++		clock := time.Unix(0, 0)
++		throttle := &progressThrottle{interval: time.Hour, now: func() time.Time { return clock }}
++
++		Expect(throttle.Allow(1, 1000)).To(BeTrue())
++		Expect(throttle.Allow(999, 1000)).To(BeFalse())
++		Expect(throttle.Allow(1000, 1000)).To(BeTrue(), "completion is never withheld")
++	})
++
++	It("does not treat an unknown total as completion", func() {
++		clock := time.Unix(0, 0)
++		throttle := &progressThrottle{interval: time.Hour, now: func() time.Time { return clock }}
++
++		Expect(throttle.Allow(1, 0)).To(BeTrue())
++		Expect(throttle.Allow(2, 0)).To(BeFalse())
++	})
++})
 diff --git a/core/http/endpoints/ollama/registry.go b/core/http/endpoints/ollama/registry.go
 new file mode 100644
-index 0000000..15b20fa
+index 0000000..0c831cd
 --- /dev/null
 +++ b/core/http/endpoints/ollama/registry.go
-@@ -0,0 +1,411 @@
+@@ -0,0 +1,441 @@
 +package ollama
 +
 +import (
@@ -3926,6 +3971,36 @@ index 0000000..15b20fa
 +			return total, readErr
 +		}
 +	}
++}
++
++// progressThrottle limits how often download progress is reported.
++//
++// The HTTP body arrives in reads far smaller than the copy buffer, so
++// reporting every read produced roughly eighty thousand NDJSON lines for a
++// single 1.3 GB model. A client renders a progress bar from these; it needs
++// them often enough to move and rarely enough to be readable.
++type progressThrottle struct {
++	interval time.Duration
++	now      func() time.Time
++	last     time.Time
++}
++
++func newProgressThrottle(interval time.Duration) *progressThrottle {
++	return &progressThrottle{interval: interval, now: time.Now}
++}
++
++// Allow reports whether this update should be emitted. The final update is
++// always emitted, so a client's bar always reaches completion.
++func (t *progressThrottle) Allow(completed, total int64) bool {
++	if total > 0 && completed >= total {
++		return true
++	}
++	now := t.now()
++	if t.last.IsZero() || now.Sub(t.last) >= t.interval {
++		t.last = now
++		return true
++	}
++	return false
 +}
 +
 +// synthesizeModelConfigYAML writes the model configuration for a pulled model.
