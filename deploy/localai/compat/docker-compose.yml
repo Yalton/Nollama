@@ -19,7 +19,12 @@ services:
       LOCALAI_AUTO_UPGRADE_BACKENDS: "false"
       LOCALAI_FORCE_META_BACKEND_CAPABILITY: "nvidia"
       LOCALAI_MAX_ACTIVE_BACKENDS: "1"
-      LOCALAI_MAX_CONCURRENT_BACKEND_REQUESTS: "1"
+      # Clients issue concurrent requests for a single turn: Open WebUI sends
+      # the completion and its title generation at once. A gate of 1 rejects
+      # the second with a 500, where Ollama would queue it. The backend is
+      # tuned with parallel slots of its own, so the gate should not be the
+      # narrower of the two.
+      LOCALAI_MAX_CONCURRENT_BACKEND_REQUESTS: "${LOCALAI_MAX_CONCURRENT_BACKEND_REQUESTS:-1}"
       LOCALAI_THREADS: "12"
       LOCALAI_WATCHDOG_IDLE: "true"
       LOCALAI_WATCHDOG_IDLE_TIMEOUT: "3m"
