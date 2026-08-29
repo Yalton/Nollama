@@ -6,7 +6,7 @@ services:
     runtime: nvidia
     gpus: all
     ports:
-      - "127.0.0.1:11435:8080"
+      - "${LOCALAI_COMPAT_BIND:-127.0.0.1}:11435:8080"
     volumes:
       - /opt/localai/compat-models:/models:${LOCALAI_MODELS_MOUNT_MODE:-ro}
       - /opt/localai/backends:/backends:ro

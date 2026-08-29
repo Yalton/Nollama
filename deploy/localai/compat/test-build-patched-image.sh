@@ -137,6 +137,8 @@ jq -e --arg image_tag "$IMAGE_TAG" '
       and .target == "/backends"
       and .read_only == true
     ))
+  # The default bind must stay loopback: reaching it from another container
+  # is an explicit operator choice, not something that drifts open.
   and ($service.ports | (
       length == 1
       and .[0].host_ip == "127.0.0.1"
