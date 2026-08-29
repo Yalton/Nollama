@@ -18,10 +18,10 @@ index 4398130..675d321 100644
  // calling. We look for any of the explicit knobs LocalAI uses to drive
  // function-call extraction (regex match, response regex, grammar triggers, XML
 diff --git a/core/config/model_config.go b/core/config/model_config.go
-index 1cc7bc9..e005513 100644
+index 1cc7bc9..292b452 100644
 --- a/core/config/model_config.go
 +++ b/core/config/model_config.go
-@@ -67,6 +67,13 @@ type ModelConfig struct {
+@@ -67,6 +67,22 @@ type ModelConfig struct {
  	// KnownInputModalities and KnownOutputModalities describe model-specific I/O
  	// that usecases alone cannot express, such as image- or audio-conditioned video.
  	KnownInputModalities  []string `yaml:"known_input_modalities,omitempty" json:"known_input_modalities,omitempty"`
@@ -32,9 +32,100 @@ index 1cc7bc9..e005513 100644
 +	// those requests into an immediate, explicit refusal. Nil means supported,
 +	// which is the case for every model that has not been shown otherwise.
 +	GrammarSupport *bool `yaml:"grammar_supported,omitempty" json:"grammar_supported,omitempty"`
++	// ToolsSupport and ThinkingSupport let an operator declare capabilities
++	// that are otherwise only detectable once the model has been loaded: the
++	// backend populates its tool-format and reasoning markers during a load,
++	// while clients ask what a model can do before ever using it. Without a
++	// declaration the same model reports different capabilities depending on
++	// whether it happens to be resident, and a client that reads them decides
++	// not to offer working features. Nil keeps the detected behaviour.
++	ToolsSupport    *bool `yaml:"tools_supported,omitempty" json:"tools_supported,omitempty"`
++	ThinkingSupport *bool `yaml:"thinking_supported,omitempty" json:"thinking_supported,omitempty"`
  	KnownOutputModalities []string `yaml:"known_output_modalities,omitempty" json:"known_output_modalities,omitempty"`
  	Pipeline              Pipeline `yaml:"pipeline,omitempty" json:"pipeline,omitempty"`
  
+diff --git a/core/http/endpoints/ollama/capabilities.go b/core/http/endpoints/ollama/capabilities.go
+index ae95236..855fd26 100644
+--- a/core/http/endpoints/ollama/capabilities.go
++++ b/core/http/endpoints/ollama/capabilities.go
+@@ -59,12 +59,21 @@ func hasVisionSupport(cfg *config.ModelConfig) bool {
+ // hasToolSupport reports whether the model is wired up for tool / function
+ // calling. Delegates to the canonical config.ModelConfig.ToolSupported.
+ func hasToolSupport(cfg *config.ModelConfig) bool {
++	// An operator declaration wins over detection. Detection reads markers the
++	// backend sets during a load, so an unloaded model under-reports and the
++	// answer changes once it becomes resident.
++	if cfg.ToolsSupport != nil {
++		return *cfg.ToolsSupport
++	}
+ 	return cfg.ToolSupported()
+ }
+ 
+ // hasThinkingSupport reports whether the model has reasoning / thinking enabled.
+ // Delegates to the canonical config.ModelConfig.ThinkingSupported.
+ func hasThinkingSupport(cfg *config.ModelConfig) bool {
++	if cfg.ThinkingSupport != nil {
++		return *cfg.ThinkingSupport
++	}
+ 	return cfg.ThinkingSupported()
+ }
+ 
+diff --git a/core/http/endpoints/ollama/capabilities_test.go b/core/http/endpoints/ollama/capabilities_test.go
+index b787b20..4c8cdd8 100644
+--- a/core/http/endpoints/ollama/capabilities_test.go
++++ b/core/http/endpoints/ollama/capabilities_test.go
+@@ -136,3 +136,51 @@ var _ = Describe("modelDetailsFromModelConfig", func() {
+ 		Expect(details.ParameterSize).To(Equal("4B"))
+ 	})
+ })
++
++// Capability detection reads markers the backend populates during a model
++// load, so the same weights reported different capabilities depending on
++// whether they happened to be resident: gpt-oss reported thinking while loaded
++// and only completion while not. A client reads this to decide which features
++// to offer, so an under-report hides working functionality.
++var _ = Describe("Ollama declared capabilities", func() {
++	chatConfig := func() *config.ModelConfig {
++		cfg := &config.ModelConfig{}
++		chat := config.FLAG_CHAT
++		usecases := config.ModelConfigUsecase(chat)
++		cfg.KnownUsecases = &usecases
++		return cfg
++	}
++
++	It("reports declared tool support without waiting for a load", func() {
++		cfg := chatConfig()
++		supported := true
++		cfg.ToolsSupport = &supported
++
++		Expect(modelCapabilities(cfg)).To(ContainElement("tools"))
++	})
++
++	It("reports declared thinking support without waiting for a load", func() {
++		cfg := chatConfig()
++		supported := true
++		cfg.ThinkingSupport = &supported
++
++		Expect(modelCapabilities(cfg)).To(ContainElement("thinking"))
++	})
++
++	It("honors an explicit denial over detection", func() {
++		cfg := chatConfig()
++		denied := false
++		cfg.ToolsSupport = &denied
++		cfg.ThinkingSupport = &denied
++
++		capabilities := modelCapabilities(cfg)
++		Expect(capabilities).NotTo(ContainElement("tools"))
++		Expect(capabilities).NotTo(ContainElement("thinking"))
++	})
++
++	It("falls back to detection when nothing is declared", func() {
++		cfg := chatConfig()
++		Expect(cfg.ToolsSupport).To(BeNil())
++		Expect(modelCapabilities(cfg)).To(ContainElement("completion"))
++	})
++})
 diff --git a/core/http/endpoints/ollama/chat.go b/core/http/endpoints/ollama/chat.go
 index bddbabf..84a535e 100644
 --- a/core/http/endpoints/ollama/chat.go
