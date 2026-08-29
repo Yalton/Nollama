@@ -75,3 +75,57 @@ None of these were visible to a fully green 175-row harness.
    fixed 32768, or the GGUF's own trained maximum.
 2. Whether to pull the seven missing production model names, cut over with a
    subset, or keep running side by side.
+
+---
+
+# Update: agent-client testing session
+
+**GPU cleared** by asking each server to release via `keep_alive: 0` rather
+than stopping containers, so production stayed up and serving throughout.
+
+## Newly verified
+
+| Test | Result |
+| --- | --- |
+| opencode tool calling, end to end | `Glob "data.txt"` then `Read data.txt` then `LINES=3` — correct |
+| opencode multi-turn (`--continue`) | session resumed, tools reused, `WORDS=5` — correct |
+| Two concurrent opencode clients | both returned distinct correct answers, no capacity errors |
+| Cancellation mid-generation | client killed at 25s; server healthy, no panics |
+| Request after a cancellation | `RECOVERED` — once the active-backend limit was raised |
+| `/api/generate` streaming | 26 chunks, `GENERATE OK`, `done_reason: stop` |
+| `/api/generate` with a system prompt | `Green` — system prompt honored |
+
+## Two further defects, both found by opencode
+
+**The active-backend limit made agent clients hang forever.** An agent uses two
+models per turn: a main model for the work and a small one for session titles.
+With `LOCALAI_MAX_ACTIVE_BACKENDS=1` the second load evicts the first, and the
+two requests cancel each other in a loop — the backend reports
+`code = Canceled desc = context canceled` and the client retries indefinitely.
+opencode hung for over ten minutes alternating between `gpt-oss:20b-32k` and
+`llama3.2:3b`. Ollama keeps both resident when VRAM allows. The limit is now a
+compose knob, still defaulting to 1, set to 2 on this deployment.
+
+**`keep_alive: 0` with an empty prompt does not unload.** `/api/generate`
+returns early on an empty prompt as a model preload and never reads
+`keep_alive`, so the standard way a client asks to free VRAM silently does
+nothing. Production answers such a request with `done_reason: "unload"`;
+staging answers `"load"`. Not yet fixed.
+
+## What the opencode session also exposed about the harness
+
+opencode resolves its small model through the global config when the project
+config does not pin one. That sent title-generation traffic to production
+while the main traffic went to staging, which looked like an external workload
+competing for the card. Pinning `small_model` alongside `model` removed it.
+
+## Still untested
+
+| Gap | Blocker |
+| --- | --- |
+| Open WebUI OpenAI connection | none, needs a UI action |
+| Stop button from the UI | none, needs a UI action |
+| Document upload / RAG embeddings under load | none, needs a UI action |
+| Vision on qwen through a client | GPU, 20.7 GB |
+| Continue.dev, Aider, Home Assistant, Obsidian | never attempted |
+| Sustained stability beyond about 30 minutes | time |
