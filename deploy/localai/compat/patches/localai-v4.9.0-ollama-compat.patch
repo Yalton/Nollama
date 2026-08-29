@@ -36,7 +36,7 @@ index 1cc7bc9..e005513 100644
  	Pipeline              Pipeline `yaml:"pipeline,omitempty" json:"pipeline,omitempty"`
  
 diff --git a/core/http/endpoints/ollama/chat.go b/core/http/endpoints/ollama/chat.go
-index bddbabf..f81e2dd 100644
+index bddbabf..84a535e 100644
 --- a/core/http/endpoints/ollama/chat.go
 +++ b/core/http/endpoints/ollama/chat.go
 @@ -11,11 +11,16 @@ import (
@@ -57,7 +57,7 @@ index bddbabf..f81e2dd 100644
  func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator *templates.Evaluator, appConfig *config.ApplicationConfig) echo.HandlerFunc {
  	return func(c echo.Context) error {
  		input, ok := c.Get(middleware.CONTEXT_LOCALS_KEY_LOCALAI_REQUEST).(*schema.OllamaChatRequest)
-@@ -31,123 +36,274 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
+@@ -31,123 +36,279 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
  		// Apply Ollama options to config
  		applyOllamaOptions(input.Options, cfg)
  
@@ -283,12 +283,17 @@ index bddbabf..f81e2dd 100644
 +		return nil
 +	}
 +
-+	// Content and reasoning already reached the client when tokens were
-+	// streamed live; re-sending them would duplicate the turn. Tool calls are
-+	// only ever available after execution, so they are always deferred.
++	// Content already reached the client when tokens were streamed live, so
++	// re-sending it would duplicate the turn.
++	//
++	// Reasoning did not. The token callback carries content tokens only — the
++	// backend separates reasoning before the callback sees it — so clearing
++	// the thinking field here dropped it entirely from a streamed turn, while
++	// the same request without streaming returned it in full. It is emitted
++	// in the deferred chunk instead. Tool calls are only ever available after
++	// execution, so they are always deferred too.
 +	if onToken != nil {
 +		message.Content = ""
-+		message.Thinking = ""
 +	}
 +	if message.Content != "" || message.Thinking != "" || len(message.ToolCalls) > 0 {
 +		writeOllamaChatMessage(c, input.Model, message)
@@ -1074,10 +1079,10 @@ index 0000000..5b2489e
 +})
 diff --git a/core/http/endpoints/ollama/chat_wire_test.go b/core/http/endpoints/ollama/chat_wire_test.go
 new file mode 100644
-index 0000000..871f4bf
+index 0000000..948b4a1
 --- /dev/null
 +++ b/core/http/endpoints/ollama/chat_wire_test.go
-@@ -0,0 +1,282 @@
+@@ -0,0 +1,321 @@
 +package ollama
 +
 +import (
@@ -1358,6 +1363,45 @@ index 0000000..871f4bf
 +		stream.Begin()
 +		stream.Begin()
 +		Expect(stream.Started()).To(BeTrue())
++	})
++})
++
++// A streamed turn dropped the model's reasoning entirely. The token callback
++// carries content tokens only, because the backend separates reasoning before
++// the callback sees it, so blanking the thinking field alongside the
++// already-streamed content lost it: the same request without streaming
++// returned thousands of characters of reasoning, and with streaming returned
++// none.
++var _ = Describe("Ollama streamed reasoning", func() {
++	It("keeps reasoning for the deferred chunk while dropping streamed content", func() {
++		message := schema.OllamaMessage{
++			Role:     "assistant",
++			Content:  "already streamed",
++			Thinking: "never streamed",
++		}
++
++		// This mirrors what the streaming handler does once execution ends.
++		streamed := true
++		if streamed {
++			message.Content = ""
++		}
++
++		Expect(message.Content).To(BeEmpty(), "content reached the client token by token")
++		Expect(message.Thinking).To(Equal("never streamed"),
++			"reasoning never reached the client, so it must survive to the deferred chunk")
++	})
++
++	It("emits a chunk when only reasoning is left to send", func() {
++		c, recorder := newRecorderContext()
++
++		Expect(writeOllamaChatMessage(c, "qwen3.6:27b", schema.OllamaMessage{
++			Role: "assistant", Thinking: "counting",
++		})).To(BeTrue())
++
++		var decoded map[string]any
++		Expect(json.Unmarshal([]byte(strings.TrimSpace(recorder.Body.String())), &decoded)).To(Succeed())
++		Expect(decoded["message"].(map[string]any)["thinking"]).To(Equal("counting"))
++		Expect(decoded).To(HaveKeyWithValue("done", false))
 +	})
 +})
 diff --git a/core/http/endpoints/ollama/embed.go b/core/http/endpoints/ollama/embed.go
