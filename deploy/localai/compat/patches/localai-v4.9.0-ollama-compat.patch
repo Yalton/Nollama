@@ -4146,7 +4146,7 @@ index 0000000..0c831cd
 +	return nil
 +}
 diff --git a/core/http/endpoints/openai/chat.go b/core/http/endpoints/openai/chat.go
-index fcec189..79fad87 100644
+index fcec189..d7ae202 100644
 --- a/core/http/endpoints/openai/chat.go
 +++ b/core/http/endpoints/openai/chat.go
 @@ -161,9 +161,12 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
@@ -4206,7 +4206,7 @@ index fcec189..79fad87 100644
  		xlog.Debug("Tool call routing decision",
  			"shouldUseFn", shouldUseFn,
  			"len(input.Functions)", len(input.Functions),
-@@ -260,137 +269,13 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
+@@ -260,145 +269,23 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
  			"config.FunctionToCall()", config.FunctionToCall(),
  		)
  
@@ -4345,7 +4345,31 @@ index fcec189..79fad87 100644
  		switch {
  		case toStream:
  
-@@ -426,10 +311,10 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
+ 			xlog.Debug("Stream request received")
+-			c.Response().Header().Set("Content-Type", "text/event-stream")
+-			c.Response().Header().Set("Cache-Control", "no-cache")
+-			c.Response().Header().Set("Connection", "keep-alive")
+-			c.Response().Header().Set("X-Correlation-ID", id)
++			// Headers are written on the first frame, not up front. A model
++			// that fails to load fails before any frame exists, and
++			// committing to 200 beforehand reports that failure inside a
++			// successful stream, where clients that branch on HTTP status
++			// never see it.
++			sse := newSSEStream(c, id)
+ 
+ 			mcpStreamMaxIterations := 10
+ 			if config.Agent.MaxIterations > 0 {
+@@ -410,7 +297,9 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
+ 				// Re-template on MCP iterations
+ 				if mcpStreamIter > 0 {
+ 					if err := middleware.CompressChatRequest(c, compressor); err != nil {
++						sse.Begin()
+ 						fmt.Fprintf(c.Response().Writer, "data: {\"error\":{\"message\":%q,\"type\":\"context_compression_error\"}}\n\n", err.Error())
++						sse.Begin()
+ 						fmt.Fprintf(c.Response().Writer, "data: [DONE]\n\n")
+ 						c.Response().Flush()
+ 						return nil
+@@ -426,10 +315,10 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
  
  				go func() {
  					if !shouldUseFn {
@@ -4358,7 +4382,89 @@ index fcec189..79fad87 100644
  						ended <- streamWorkerResult{usage: u, err: err}
  					}
  				}()
-@@ -709,240 +594,21 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
+@@ -490,6 +379,7 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
+ 							continue
+ 						}
+ 						xlog.Debug("Sending chunk", "chunk", string(respData))
++						sse.Begin()
+ 						_, err = fmt.Fprintf(c.Response().Writer, "data: %s\n\n", string(respData))
+ 						if err != nil {
+ 							xlog.Debug("Sending chunk failed", "error", err)
+@@ -504,6 +394,15 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
+ 						}
+ 						xlog.Error("Stream ended with error", "error", res.err)
+ 
++						if !sse.Started() {
++							// Nothing has gone out, so the failure can still
++							// choose the status the client will surface.
++							if IsUnsupportedModalityError(res.err) || IsConstrainedOutputError(res.err) {
++								return echo.NewHTTPError(http.StatusBadRequest, res.err.Error())
++							}
++							return echo.NewHTTPError(http.StatusInternalServerError, res.err.Error())
++						}
++
+ 						errorResp := schema.ErrorResponse{
+ 							Error: &schema.APIError{
+ 								Message: res.err.Error(),
+@@ -514,10 +413,13 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
+ 						respData, marshalErr := json.Marshal(errorResp)
+ 						if marshalErr != nil {
+ 							xlog.Error("Failed to marshal error response", "error", marshalErr)
++							sse.Begin()
+ 							fmt.Fprintf(c.Response().Writer, "data: {\"error\":{\"message\":\"Internal error\",\"type\":\"server_error\"}}\n\n")
+ 						} else {
++							sse.Begin()
+ 							fmt.Fprintf(c.Response().Writer, "data: %s\n\n", respData)
+ 						}
++						sse.Begin()
+ 						fmt.Fprintf(c.Response().Writer, "data: [DONE]\n\n")
+ 						c.Response().Flush()
+ 
+@@ -580,6 +482,7 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
+ 								"result": toolResult,
+ 							}
+ 							if mcpEventData, err := json.Marshal(mcpEvent); err == nil {
++								sse.Begin()
+ 								fmt.Fprintf(c.Response().Writer, "data: %s\n\n", mcpEventData)
+ 								c.Response().Flush()
+ 							}
+@@ -621,6 +524,7 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
+ 							Object: "chat.completion.chunk",
+ 						}
+ 						respData, _ := json.Marshal(toolCallMsg)
++						sse.Begin()
+ 						fmt.Fprintf(c.Response().Writer, "data: %s\n\n", respData)
+ 						c.Response().Flush()
+ 						toolsCalled = true
+@@ -659,6 +563,7 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
+ 
+ 				middleware.StampUsage(c, input.Model, finalUsage.Prompt, finalUsage.Completion)
+ 
++				sse.Begin()
+ 				fmt.Fprintf(c.Response().Writer, "data: %s\n\n", respData)
+ 
+ 				// Trailing usage chunk per OpenAI spec: emit only when the
+@@ -675,9 +580,11 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
+ 					trailerUsage := streamUsageFromTokenUsage(finalUsage, extraUsage)
+ 					trailerUsage.CompressionMeta = middleware.CompressionMetadata(c)
+ 					trailer := streamUsageTrailerJSON(id, input.Model, created, trailerUsage)
++					sse.Begin()
+ 					_, _ = fmt.Fprintf(c.Response().Writer, "data: %s\n\n", trailer)
+ 				}
+ 
++				sse.Begin()
+ 				fmt.Fprintf(c.Response().Writer, "data: [DONE]\n\n")
+ 				c.Response().Flush()
+ 				xlog.Debug("Stream ended")
+@@ -685,6 +592,7 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
+ 			} // end MCP stream iteration loop
+ 
+ 			// Safety fallback
++			sse.Begin()
+ 			fmt.Fprintf(c.Response().Writer, "data: [DONE]\n\n")
+ 			c.Response().Flush()
+ 			return nil
+@@ -709,240 +617,21 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
  					}
  				}
  
@@ -4477,9 +4583,7 @@ index fcec189..79fad87 100644
 -							textContentToReturn = functions.StripToolCallMarkup(cbRawResult)
 -						}
 -					}
-+				result := execution.Choices
-+				tokenUsage := execution.Usage
- 
+-
 -					noActionsToRun := len(funcResults) > 0 && funcResults[0].Name == noActionName || len(funcResults) == 0
 -
 -					switch {
@@ -4560,7 +4664,9 @@ index fcec189..79fad87 100644
 -						}
 -					}
 -				}
--
++				result := execution.Choices
++				tokenUsage := execution.Usage
+ 
 -				// Automatic tool parsing fallback: when no tools/functions were in the
 -				// request but the model emitted tool call markup, parse and surface them.
 -				if !shouldUseFn && config.FunctionsConfig.AutomaticToolParsingFallback && len(result) > 0 {
@@ -4609,6 +4715,59 @@ index fcec189..79fad87 100644
  
  				// MCP server-side tool execution loop:
  				// If we have MCP tools and the model returned tool_calls, execute MCP tools
+diff --git a/core/http/endpoints/openai/chat_emit.go b/core/http/endpoints/openai/chat_emit.go
+index 43d4ab2..ea6e716 100644
+--- a/core/http/endpoints/openai/chat_emit.go
++++ b/core/http/endpoints/openai/chat_emit.go
+@@ -3,6 +3,7 @@ package openai
+ import (
+ 	"encoding/json"
+ 	"fmt"
++	"github.com/labstack/echo/v4"
+ 
+ 	"github.com/mudler/LocalAI/core/backend"
+ 	"github.com/mudler/LocalAI/core/schema"
+@@ -296,3 +297,40 @@ func buildDeferredToolCallChunks(
+ 
+ 	return out
+ }
++
++// sseStream defers the server-sent-event headers until there is a frame to
++// send.
++//
++// Writing them up front commits the response to HTTP 200 before inference has
++// started. A model that fails to load fails before the first frame, so the
++// failure was reported inside a successful stream — invisible to any client
++// that branches on the HTTP status. Waiting for the first frame keeps a
++// pre-generation failure reportable as a status, and changes nothing once
++// streaming is genuinely under way.
++type sseStream struct {
++	context       echo.Context
++	correlationID string
++	started       bool
++}
++
++func newSSEStream(c echo.Context, correlationID string) *sseStream {
++	return &sseStream{context: c, correlationID: correlationID}
++}
++
++// Begin writes the streaming headers once, on the first frame.
++func (s *sseStream) Begin() {
++	if s.started {
++		return
++	}
++	s.started = true
++	header := s.context.Response().Header()
++	header.Set("Content-Type", "text/event-stream")
++	header.Set("Cache-Control", "no-cache")
++	header.Set("Connection", "keep-alive")
++	header.Set("X-Correlation-ID", s.correlationID)
++}
++
++// Started reports whether any frame has been committed to the response.
++func (s *sseStream) Started() bool {
++	return s.started
++}
 diff --git a/core/http/endpoints/openai/chat_engine.go b/core/http/endpoints/openai/chat_engine.go
 new file mode 100644
 index 0000000..8361930
@@ -5179,13 +5338,18 @@ index 0000000..8361930
 +}
 diff --git a/core/http/endpoints/openai/chat_engine_test.go b/core/http/endpoints/openai/chat_engine_test.go
 new file mode 100644
-index 0000000..bed0611
+index 0000000..363381f
 --- /dev/null
 +++ b/core/http/endpoints/openai/chat_engine_test.go
-@@ -0,0 +1,250 @@
+@@ -0,0 +1,297 @@
 +package openai
 +
 +import (
++	"net/http"
++	"net/http/httptest"
++	"strings"
++
++	"github.com/labstack/echo/v4"
 +	"github.com/mudler/LocalAI/core/config"
 +	"github.com/mudler/LocalAI/core/schema"
 +	"github.com/mudler/LocalAI/pkg/functions"
@@ -5431,6 +5595,48 @@ index 0000000..bed0611
 +		supported := true
 +		_, _, _, err := newEngine().Prepare(jsonRequest(), newConfig(&supported))
 +		Expect(err).NotTo(HaveOccurred())
++	})
++})
++
++// The OpenAI stream had the same defect as the native one: headers written up
++// front committed the response to 200, so a model that failed to load reported
++// the failure inside a successful stream, where a client branching on HTTP
++// status never sees it.
++var _ = Describe("OpenAI streaming response commitment", func() {
++	newContext := func() (echo.Context, *httptest.ResponseRecorder) {
++		e := echo.New()
++		recorder := httptest.NewRecorder()
++		request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("{}"))
++		return e.NewContext(request, recorder), recorder
++	}
++
++	It("has not committed a status before the first frame", func() {
++		c, recorder := newContext()
++		stream := newSSEStream(c, "req-1")
++
++		Expect(stream.Started()).To(BeFalse())
++		Expect(recorder.Body.Len()).To(BeZero())
++		Expect(recorder.Header().Get("Content-Type")).To(BeEmpty())
++	})
++
++	It("writes the streaming headers on the first frame", func() {
++		c, recorder := newContext()
++		stream := newSSEStream(c, "req-1")
++
++		stream.Begin()
++		Expect(stream.Started()).To(BeTrue())
++		Expect(recorder.Header().Get("Content-Type")).To(Equal("text/event-stream"))
++		Expect(recorder.Header().Get("X-Correlation-ID")).To(Equal("req-1"),
++			"the correlation header still accompanies the stream")
++	})
++
++	It("is idempotent, so every later frame is a no-op", func() {
++		c, _ := newContext()
++		stream := newSSEStream(c, "req-1")
++
++		stream.Begin()
++		stream.Begin()
++		Expect(stream.Started()).To(BeTrue())
 +	})
 +})
 diff --git a/core/http/endpoints/openai/chat_stream_usage_test.go b/core/http/endpoints/openai/chat_stream_usage_test.go
