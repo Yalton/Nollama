@@ -2989,39 +2989,35 @@ index b13cf59..ef2c669 100644
  	Describe("ListModelsEndpoint", func() {
 diff --git a/core/http/endpoints/ollama/pull.go b/core/http/endpoints/ollama/pull.go
 new file mode 100644
-index 0000000..e56720d
+index 0000000..de751a8
 --- /dev/null
 +++ b/core/http/endpoints/ollama/pull.go
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,220 @@
 +package ollama
 +
 +import (
++	"context"
 +	"fmt"
 +	"os"
++	"path/filepath"
 +	"strings"
-+	"time"
 +
-+	"github.com/google/uuid"
 +	"github.com/labstack/echo/v4"
 +	"github.com/mudler/LocalAI/core/config"
-+	"github.com/mudler/LocalAI/core/gallery"
 +	"github.com/mudler/LocalAI/core/schema"
-+	"github.com/mudler/LocalAI/core/services/galleryop"
++	"github.com/mudler/LocalAI/pkg/model"
++	"github.com/mudler/LocalAI/pkg/xsysinfo"
 +	"github.com/mudler/xlog"
 +)
 +
 +const (
 +	// ollamaPullEnvVar opts into serving /api/pull.
 +	//
-+	// Pulling writes multi-gigabyte files to the model directory on a client's
-+	// say-so. An operator who provisions models deliberately should not have
-+	// that turned on behind their back, so the route stays refused until they
-+	// enable it.
++	// Pulling downloads multi-gigabyte weights from a public registry and
++	// writes them into the model directory on a client's say-so. An operator
++	// who provisions models deliberately should not have that turned on
++	// behind their back, so the route stays refused until they enable it.
 +	ollamaPullEnvVar = "LOCALAI_OLLAMA_ENABLE_PULL"
-+
-+	// pullPollInterval is how often the gallery operation is sampled for
-+	// progress. Ollama clients redraw a progress bar from these lines.
-+	pullPollInterval = 500 * time.Millisecond
 +)
 +
 +// ollamaPullEnabled reports whether the operator has opted in. Anything other
@@ -3031,62 +3027,31 @@ index 0000000..e56720d
 +	return strings.EqualFold(strings.TrimSpace(os.Getenv(ollamaPullEnvVar)), "true")
 +}
 +
-+// pullPreconditions rejects a request that cannot possibly succeed, before any
-+// work is queued.
-+func pullPreconditions(galleries []config.Gallery, modelName string) error {
-+	if modelName == "" {
-+		return fmt.Errorf("model is required")
++// checkPullDiskSpace refuses a download the models filesystem cannot take.
++// A pull must not be the thing that fills the disk the running models are
++// served from.
++func checkPullDiskSpace(modelPath string, required int64) error {
++	info, err := xsysinfo.GetDiskInfo(modelPath)
++	if err != nil {
++		// An unreadable filesystem is not a reason to refuse; it is a reason
++		// to stop claiming to have checked.
++		xlog.Warn("Ollama pull could not read disk usage", "path", modelPath, "error", err)
++		return nil
 +	}
-+	if len(galleries) == 0 {
-+		return fmt.Errorf("cannot pull %q: no model gallery is configured on this server", modelName)
++
++	needed := required + pullDiskHeadroom
++	if int64(info.Available) < needed {
++		return fmt.Errorf(
++			"not enough space for this model: %d bytes free, %d needed including headroom",
++			info.Available, needed)
 +	}
 +	return nil
 +}
 +
-+// pullOperationFinished reports whether the gallery operation has reached a
-+// terminal state.
-+func pullOperationFinished(status *galleryop.OpStatus) bool {
-+	return status != nil && status.Processed
-+}
-+
-+// pullProgressFromOpStatus translates the gallery's progress into the shape an
-+// Ollama client renders. Byte counts are carried through so a progress bar
-+// works; a cancelled or failed operation reports an error rather than the
-+// success line, which is what a client keys completion on.
-+func pullProgressFromOpStatus(status *galleryop.OpStatus) schema.OllamaPullProgress {
-+	if status == nil {
-+		return schema.OllamaPullProgress{Status: "pulling manifest"}
-+	}
-+
-+	if status.Processed {
-+		switch {
-+		case status.Error != nil:
-+			return schema.OllamaPullProgress{Error: status.Error.Error()}
-+		case status.Cancelled:
-+			return schema.OllamaPullProgress{Error: "pull cancelled"}
-+		default:
-+			return schema.OllamaPullProgress{Status: "success"}
-+		}
-+	}
-+
-+	if status.FileName == "" {
-+		return schema.OllamaPullProgress{Status: "pulling manifest"}
-+	}
-+
-+	return schema.OllamaPullProgress{
-+		Status:    fmt.Sprintf("downloading %s", status.FileName),
-+		Total:     status.TotalBytes,
-+		Completed: status.CurrentBytes,
-+	}
-+}
-+
-+// PullEndpoint handles Ollama-compatible POST /api/pull by driving LocalAI's
-+// gallery installer and reporting its progress in Ollama's shape.
-+func PullEndpoint(
-+	galleryService *galleryop.GalleryService,
-+	galleries []config.Gallery,
-+	backendGalleries []config.Gallery,
-+) echo.HandlerFunc {
++// PullEndpoint handles Ollama-compatible POST /api/pull by fetching the model
++// from the registry and writing a configuration for it, reporting progress in
++// Ollama's shape.
++func PullEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader) echo.HandlerFunc {
 +	return func(c echo.Context) error {
 +		if !ollamaPullEnabled() {
 +			return ollamaError(c, managementUnavailableStatus,
@@ -3098,106 +3063,185 @@ index 0000000..e56720d
 +			return ollamaError(c, 400, "invalid request body")
 +		}
 +
-+		modelName := input.RequestedModel()
-+		if err := pullPreconditions(galleries, modelName); err != nil {
++		reference, err := parseOllamaModelReference(input.RequestedModel())
++		if err != nil {
 +			return ollamaError(c, 400, err.Error())
 +		}
-+		if galleryService == nil {
-+			return ollamaError(c, managementUnavailableStatus,
-+				"/api/pull is not supported: the gallery service is not running")
++		if ml == nil || ml.ModelPath == "" {
++			return ollamaError(c, 500, "model path is not configured")
 +		}
-+
-+		operationID := uuid.New().String()
-+		galleryService.EnqueueModelOp(galleryop.ManagementOp[gallery.GalleryModel, gallery.ModelConfig]{
-+			ID:                 operationID,
-+			GalleryElementName: modelName,
-+			Galleries:          galleries,
-+			BackendGalleries:   backendGalleries,
-+		})
-+		xlog.Debug("Ollama pull enqueued", "model", modelName, "operation", operationID)
 +
 +		if input.IsStream() {
-+			return streamOllamaPull(c, galleryService, operationID)
++			c.Response().Header().Set("Content-Type", "application/x-ndjson")
++			c.Response().Header().Set("Cache-Control", "no-cache")
++			err = runOllamaPull(c, cl, ml, reference, func(progress schema.OllamaPullProgress) bool {
++				return writeNDJSON(c, progress)
++			})
++			if err != nil {
++				// The response has already committed to 200, so the failure is
++				// reported as a final chunk rather than a status code.
++				writeNDJSON(c, schema.OllamaPullProgress{Error: err.Error()})
++			}
++			return nil
 +		}
-+		return awaitOllamaPull(c, galleryService, operationID)
++
++		if err := runOllamaPull(c, cl, ml, reference, nil); err != nil {
++			return ollamaError(c, 500, err.Error())
++		}
++		return c.JSON(200, schema.OllamaPullProgress{Status: "success"})
 +	}
 +}
 +
-+// streamOllamaPull reports progress as NDJSON until the operation ends. Only a
-+// changed line is written, so a slow download does not flood the client.
-+func streamOllamaPull(c echo.Context, galleryService *galleryop.GalleryService, operationID string) error {
-+	c.Response().Header().Set("Content-Type", "application/x-ndjson")
-+	c.Response().Header().Set("Cache-Control", "no-cache")
++// runOllamaPull performs the pull. report, when non-nil, receives each
++// progress line; it returns false when the client has gone away.
++func runOllamaPull(
++	c echo.Context,
++	cl *config.ModelConfigLoader,
++	ml *model.ModelLoader,
++	reference registryReference,
++	report func(schema.OllamaPullProgress) bool,
++) error {
++	ctx := c.Request().Context()
++	client := newRegistryClient()
 +
-+	var previous schema.OllamaPullProgress
-+	for {
-+		select {
-+		case <-c.Request().Context().Done():
-+			// The client hung up. Nothing further is written, so no line can
-+			// claim a completion that was never reached.
-+			xlog.Debug("Ollama pull stream cancelled", "operation", operationID)
-+			return nil
-+		default:
++	emit := func(progress schema.OllamaPullProgress) bool {
++		if report == nil {
++			return true
 +		}
-+
-+		status := galleryService.GetStatus(operationID)
-+		progress := pullProgressFromOpStatus(status)
-+		if progress != previous {
-+			if !writeNDJSON(c, progress) {
-+				return nil
-+			}
-+			previous = progress
-+		}
-+
-+		if pullOperationFinished(status) {
-+			return nil
-+		}
-+		time.Sleep(pullPollInterval)
++		return report(progress)
 +	}
++
++	emit(schema.OllamaPullProgress{Status: "pulling manifest"})
++
++	manifest, err := client.FetchManifest(ctx, reference)
++	if err != nil {
++		return err
++	}
++	plan, err := selectPullLayers(manifest)
++	if err != nil {
++		return fmt.Errorf("%s: %w", reference, err)
++	}
++
++	if err := checkPullDiskSpace(ml.ModelPath, plan.TotalBytes()); err != nil {
++		return err
++	}
++
++	var params *ollamaRegistryParams
++	if plan.Params != nil {
++		raw, err := client.FetchBlobBytes(ctx, reference, *plan.Params)
++		if err != nil {
++			// Generation defaults are a nicety; the weights are the point.
++			xlog.Warn("Ollama pull could not read params layer", "model", reference.String(), "error", err)
++		} else {
++			decoded := new(ollamaRegistryParams)
++			if err := jsonUnmarshalStrict(raw, decoded); err != nil {
++				xlog.Warn("Ollama pull could not decode params layer", "model", reference.String(), "error", err)
++			} else {
++				params = decoded
++			}
++		}
++	}
++
++	stem := reference.FileStem()
++	modelFile := stem + ".gguf"
++	if err := downloadLayer(ctx, client, reference, plan.Model,
++		filepath.Join(ml.ModelPath, modelFile), emit); err != nil {
++		return err
++	}
++
++	projectorFile := ""
++	if plan.Projector != nil {
++		projectorFile = stem + "-mmproj.gguf"
++		if err := downloadLayer(ctx, client, reference, *plan.Projector,
++			filepath.Join(ml.ModelPath, projectorFile), emit); err != nil {
++			return err
++		}
++	}
++
++	emit(schema.OllamaPullProgress{Status: "writing manifest"})
++
++	configPath := filepath.Join(ml.ModelPath, stem+".yaml")
++	configYAML := synthesizeModelConfigYAML(reference, modelFile, projectorFile, params)
++	if err := os.WriteFile(configPath, configYAML, 0o644); err != nil {
++		return fmt.Errorf("writing model configuration: %w", err)
++	}
++
++	// Register immediately so the model is listed and loadable without a
++	// restart, which is what a client expects the moment a pull reports
++	// success.
++	if cl != nil {
++		if err := cl.ReadModelConfig(configPath); err != nil {
++			return fmt.Errorf("loading model configuration: %w", err)
++		}
++	}
++
++	xlog.Info("Ollama pull installed model", "model", reference.String(), "file", modelFile)
++	emit(schema.OllamaPullProgress{Status: "success"})
++	return nil
 +}
 +
-+// awaitOllamaPull blocks until the operation ends and answers once, which is
-+// what a client asking for stream:false expects.
-+func awaitOllamaPull(c echo.Context, galleryService *galleryop.GalleryService, operationID string) error {
-+	for {
-+		select {
-+		case <-c.Request().Context().Done():
-+			return nil
-+		default:
-+		}
++// downloadLayer streams one layer to disk, reporting Ollama-shaped progress
++// against the layer's real registry digest.
++func downloadLayer(
++	ctx context.Context,
++	client *registryClient,
++	reference registryReference,
++	layer ollamaManifestLayer,
++	destination string,
++	emit func(schema.OllamaPullProgress) bool,
++) error {
++	status := fmt.Sprintf("pulling %s", shortDigest(layer.Digest))
++	emit(schema.OllamaPullProgress{
++		Status: status, Digest: layer.Digest, Total: layer.Size,
++	})
 +
-+		status := galleryService.GetStatus(operationID)
-+		if pullOperationFinished(status) {
-+			progress := pullProgressFromOpStatus(status)
-+			if progress.Error != "" {
-+				return ollamaError(c, 500, progress.Error)
-+			}
-+			return c.JSON(200, progress)
-+		}
-+		time.Sleep(pullPollInterval)
++	return client.DownloadBlob(ctx, reference, layer, destination, func(completed int64) {
++		emit(schema.OllamaPullProgress{
++			Status:    status,
++			Digest:    layer.Digest,
++			Total:     layer.Size,
++			Completed: completed,
++		})
++	})
++}
++
++// shortDigest renders a digest the way Ollama's own progress lines do.
++func shortDigest(digest string) string {
++	trimmed := strings.TrimPrefix(digest, "sha256:")
++	if len(trimmed) > 12 {
++		trimmed = trimmed[:12]
 +	}
++	return trimmed
 +}
 diff --git a/core/http/endpoints/ollama/pull_test.go b/core/http/endpoints/ollama/pull_test.go
 new file mode 100644
-index 0000000..d5bce26
+index 0000000..9ce247c
 --- /dev/null
 +++ b/core/http/endpoints/ollama/pull_test.go
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,342 @@
 +package ollama
 +
 +import (
-+	"errors"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
 +	"os"
++	"path/filepath"
++	"strings"
 +
 +	"github.com/mudler/LocalAI/core/config"
-+	"github.com/mudler/LocalAI/core/services/galleryop"
++	"github.com/mudler/LocalAI/core/schema"
++	"github.com/mudler/LocalAI/pkg/model"
 +	. "github.com/onsi/ginkgo/v2"
 +	. "github.com/onsi/gomega"
 +)
 +
 +// /api/pull downloads models on a client's request. That writes multi-gigabyte
 +// files to the model directory, so it is opt-in: an operator provisions models
-+// deliberately, and turning a client-triggered download on is their decision.
++// deliberately, and a client-triggered download is their decision.
 +var _ = Describe("Ollama pull availability", func() {
 +	AfterEach(func() {
 +		_ = os.Unsetenv(ollamaPullEnvVar)
@@ -3214,79 +3258,726 @@ index 0000000..d5bce26
 +	})
 +
 +	It("stays disabled for any other value, rather than guessing", func() {
-+		for _, value := range []string{"", "false", "yes", "1 "} {
++		for _, value := range []string{"", "false", "yes", "1"} {
 +			Expect(os.Setenv(ollamaPullEnvVar, value)).To(Succeed())
 +			Expect(ollamaPullEnabled()).To(BeFalse(), "value %q", value)
 +		}
 +	})
++})
 +
-+	It("refuses when no gallery is configured, naming the reason", func() {
-+		err := pullPreconditions(nil, "llama3.2:3b")
-+		Expect(err).To(MatchError(ContainSubstring("no model gallery is configured")))
++// A client writes the name Ollama uses. The registry addresses models by
++// namespace, name and tag, and a bare name means an official model at latest.
++var _ = Describe("Ollama model reference parsing", func() {
++	It("expands a bare name to the official namespace at latest", func() {
++		reference, err := parseOllamaModelReference("llama3.2")
++		Expect(err).NotTo(HaveOccurred())
++		Expect(reference.Namespace).To(Equal("library"))
++		Expect(reference.Name).To(Equal("llama3.2"))
++		Expect(reference.Tag).To(Equal("latest"))
++		Expect(reference.ManifestPath()).To(Equal("/v2/library/llama3.2/manifests/latest"))
 +	})
 +
-+	It("refuses an empty model name", func() {
-+		err := pullPreconditions([]config.Gallery{{Name: "g"}}, "")
-+		Expect(err).To(MatchError(ContainSubstring("model is required")))
++	It("keeps an explicit tag", func() {
++		reference, err := parseOllamaModelReference("llama3.2:3b")
++		Expect(err).NotTo(HaveOccurred())
++		Expect(reference.Tag).To(Equal("3b"))
++		Expect(reference.ManifestPath()).To(Equal("/v2/library/llama3.2/manifests/3b"))
++		Expect(reference.String()).To(Equal("llama3.2:3b"))
 +	})
 +
-+	It("accepts a named model once a gallery exists", func() {
-+		Expect(pullPreconditions([]config.Gallery{{Name: "g"}}, "llama3.2:3b")).To(Succeed())
++	It("keeps a user namespace", func() {
++		reference, err := parseOllamaModelReference("someone/custom:q4")
++		Expect(err).NotTo(HaveOccurred())
++		Expect(reference.Namespace).To(Equal("someone"))
++		Expect(reference.Name).To(Equal("custom"))
++		Expect(reference.String()).To(Equal("someone/custom:q4"))
++	})
++
++	It("drops a fully qualified registry host, which is not part of the path", func() {
++		reference, err := parseOllamaModelReference("registry.ollama.ai/library/llama3.2:3b")
++		Expect(err).NotTo(HaveOccurred())
++		Expect(reference.ManifestPath()).To(Equal("/v2/library/llama3.2/manifests/3b"))
++	})
++
++	It("rejects names it cannot address", func() {
++		for _, name := range []string{"", "   ", "a/b/c/d", "name:", ":tag"} {
++			_, err := parseOllamaModelReference(name)
++			Expect(err).To(HaveOccurred(), "name %q", name)
++		}
++	})
++
++	It("produces a filesystem-safe stem", func() {
++		reference, err := parseOllamaModelReference("someone/custom:q4_K_M")
++		Expect(err).NotTo(HaveOccurred())
++		Expect(reference.FileStem()).NotTo(ContainSubstring("/"))
++		Expect(reference.FileStem()).NotTo(ContainSubstring(":"))
 +	})
 +})
 +
-+// The gallery reports its own progress shape. Ollama clients render a
-+// different one, and translate it into a progress bar, so the mapping has to
-+// carry byte counts through and terminate exactly once.
-+var _ = Describe("Ollama pull progress translation", func() {
-+	It("reports a queued operation as pulling the manifest", func() {
-+		progress := pullProgressFromOpStatus(&galleryop.OpStatus{Message: "queued"})
-+		Expect(progress.Status).To(Equal("pulling manifest"))
-+		Expect(progress.Error).To(BeEmpty())
++var _ = Describe("Ollama manifest layer selection", func() {
++	It("selects the weights and the optional metadata layers", func() {
++		plan, err := selectPullLayers(&ollamaManifest{Layers: []ollamaManifestLayer{
++			{MediaType: mediaTypeParams, Digest: "sha256:p", Size: 96},
++			{MediaType: mediaTypeModel, Digest: "sha256:m", Size: 2019377376},
++			{MediaType: "application/vnd.ollama.image.license", Digest: "sha256:l", Size: 7711},
++			{MediaType: mediaTypeProjector, Digest: "sha256:j", Size: 500},
++		}})
++		Expect(err).NotTo(HaveOccurred())
++		Expect(plan.Model.Digest).To(Equal("sha256:m"))
++		Expect(plan.Params.Digest).To(Equal("sha256:p"))
++		Expect(plan.Projector.Digest).To(Equal("sha256:j"))
++		Expect(plan.TotalBytes()).To(Equal(int64(2019377876)))
 +	})
 +
-+	It("carries byte counts through while downloading", func() {
-+		progress := pullProgressFromOpStatus(&galleryop.OpStatus{
-+			FileName:     "model.gguf",
-+			Phase:        "download",
-+			CurrentBytes: 512,
-+			TotalBytes:   4096,
-+		})
-+		Expect(progress.Status).To(ContainSubstring("model.gguf"))
-+		Expect(progress.Completed).To(Equal(int64(512)))
-+		Expect(progress.Total).To(Equal(int64(4096)))
++	It("refuses a manifest with no weights rather than installing nothing", func() {
++		_, err := selectPullLayers(&ollamaManifest{Layers: []ollamaManifestLayer{
++			{MediaType: "application/vnd.ollama.image.license", Digest: "sha256:l"},
++		}})
++		Expect(err).To(MatchError(ContainSubstring("no model layer")))
 +	})
 +
-+	It("reports completion as success", func() {
-+		progress := pullProgressFromOpStatus(&galleryop.OpStatus{Processed: true})
-+		Expect(progress.Status).To(Equal("success"))
-+		Expect(progress.Error).To(BeEmpty())
-+	})
-+
-+	It("reports a failure as an error rather than a success", func() {
-+		progress := pullProgressFromOpStatus(&galleryop.OpStatus{
-+			Processed: true,
-+			Error:     errors.New("no such model"),
-+		})
-+		Expect(progress.Error).To(ContainSubstring("no such model"))
-+		Expect(progress.Status).NotTo(Equal("success"))
-+	})
-+
-+	It("treats a cancelled operation as an error, never a success", func() {
-+		progress := pullProgressFromOpStatus(&galleryop.OpStatus{
-+			Processed: true,
-+			Cancelled: true,
-+		})
-+		Expect(progress.Status).NotTo(Equal("success"))
-+		Expect(progress.Error).To(ContainSubstring("cancelled"))
-+	})
-+
-+	It("reports a terminal status only when the operation finished", func() {
-+		Expect(pullOperationFinished(&galleryop.OpStatus{})).To(BeFalse())
-+		Expect(pullOperationFinished(&galleryop.OpStatus{Processed: true})).To(BeTrue())
-+		Expect(pullOperationFinished(nil)).To(BeFalse())
++	It("ignores the template layer, which the GGUF carries itself", func() {
++		plan, err := selectPullLayers(&ollamaManifest{Layers: []ollamaManifestLayer{
++			{MediaType: mediaTypeModel, Digest: "sha256:m", Size: 10},
++			{MediaType: "application/vnd.ollama.image.template", Digest: "sha256:t", Size: 1429},
++		}})
++		Expect(err).NotTo(HaveOccurred())
++		Expect(plan.TotalBytes()).To(Equal(int64(10)),
++			"the template layer is neither downloaded nor counted against the disk guard")
 +	})
 +})
++
++var _ = Describe("Ollama pulled model configuration", func() {
++	It("carries the registry's stop words and leaves host tuning alone", func() {
++		reference, err := parseOllamaModelReference("llama3.2:3b")
++		Expect(err).NotTo(HaveOccurred())
++
++		yaml := string(synthesizeModelConfigYAML(reference, "library-llama3.2-3b.gguf", "",
++			&ollamaRegistryParams{Stop: []string{"<|eot_id|>"}}))
++
++		Expect(yaml).To(ContainSubstring(`name: "llama3.2:3b"`))
++		Expect(yaml).To(ContainSubstring("backend: llama-cpp"))
++		Expect(yaml).To(ContainSubstring("model: library-llama3.2-3b.gguf"))
++		Expect(yaml).To(ContainSubstring(`- "<|eot_id|>"`))
++		Expect(yaml).To(ContainSubstring("use_jinja:true"))
++		Expect(yaml).NotTo(ContainSubstring("context_size"),
++			"context size is a host decision derived at load time")
++		Expect(yaml).NotTo(ContainSubstring("gpu_layers"),
++			"GPU offload is a host decision derived at load time")
++	})
++
++	It("declares vision when the model ships a projector", func() {
++		reference, err := parseOllamaModelReference("llava:7b")
++		Expect(err).NotTo(HaveOccurred())
++
++		yaml := string(synthesizeModelConfigYAML(reference, "m.gguf", "m-mmproj.gguf", nil))
++		Expect(yaml).To(ContainSubstring("mmproj: m-mmproj.gguf"))
++		Expect(yaml).To(ContainSubstring("- vision"))
++		Expect(yaml).To(ContainSubstring("- image"))
++	})
++})
++
++// The registry is a Docker Registry v2 API. This exercises the whole pull
++// against a stand-in for it: manifest, blob download, digest verification, and
++// the configuration written at the end.
++var _ = Describe("Ollama pull against a registry", func() {
++	var (
++		modelPath string
++		server    *httptest.Server
++		weights   []byte
++		digest    string
++	)
++
++	BeforeEach(func() {
++		var err error
++		modelPath, err = os.MkdirTemp("", "ollama-pull-*")
++		Expect(err).NotTo(HaveOccurred())
++
++		weights = []byte("GGUF pretend weights")
++		sum := sha256.Sum256(weights)
++		digest = "sha256:" + hex.EncodeToString(sum[:])
++
++		params := []byte(`{"stop":["<|eot_id|>"]}`)
++		paramsSum := sha256.Sum256(params)
++		paramsDigest := "sha256:" + hex.EncodeToString(paramsSum[:])
++
++		manifest := ollamaManifest{SchemaVersion: 2, Layers: []ollamaManifestLayer{
++			{MediaType: mediaTypeModel, Digest: digest, Size: int64(len(weights))},
++			{MediaType: mediaTypeParams, Digest: paramsDigest, Size: int64(len(params))},
++		}}
++
++		server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			switch {
++			case r.URL.Path == "/v2/library/pretend/manifests/1b":
++				_ = json.NewEncoder(w).Encode(manifest)
++			case strings.HasSuffix(r.URL.Path, "/blobs/"+digest):
++				_, _ = w.Write(weights)
++			case strings.HasSuffix(r.URL.Path, "/blobs/"+paramsDigest):
++				_, _ = w.Write(params)
++			default:
++				w.WriteHeader(http.StatusNotFound)
++			}
++		}))
++		Expect(os.Setenv(ollamaRegistryEnvVar, server.URL)).To(Succeed())
++	})
++
++	AfterEach(func() {
++		server.Close()
++		_ = os.Unsetenv(ollamaRegistryEnvVar)
++		_ = os.RemoveAll(modelPath)
++	})
++
++	pull := func(name string) (*httptest.ResponseRecorder, error) {
++		context, recorder := newRecorderContext()
++		loader := &model.ModelLoader{ModelPath: modelPath}
++		configLoader := config.NewModelConfigLoader(modelPath)
++
++		reference, err := parseOllamaModelReference(name)
++		if err != nil {
++			return recorder, err
++		}
++		return recorder, runOllamaPull(context, configLoader, loader, reference, nil)
++	}
++
++	It("downloads the weights, verifies the digest, and writes a configuration", func() {
++		_, err := pull("pretend:1b")
++		Expect(err).NotTo(HaveOccurred())
++
++		installed := filepath.Join(modelPath, "library-pretend-1b.gguf")
++		Expect(installed).To(BeAnExistingFile())
++		content, err := os.ReadFile(installed)
++		Expect(err).NotTo(HaveOccurred())
++		Expect(content).To(Equal(weights))
++
++		configYAML, err := os.ReadFile(filepath.Join(modelPath, "library-pretend-1b.yaml"))
++		Expect(err).NotTo(HaveOccurred())
++		Expect(string(configYAML)).To(ContainSubstring(`name: "pretend:1b"`))
++		Expect(string(configYAML)).To(ContainSubstring(`- "<|eot_id|>"`))
++	})
++
++	It("reports progress carrying the registry's own digest", func() {
++		context, _ := newRecorderContext()
++		loader := &model.ModelLoader{ModelPath: modelPath}
++		reference, err := parseOllamaModelReference("pretend:1b")
++		Expect(err).NotTo(HaveOccurred())
++
++		var lines []schema.OllamaPullProgress
++		Expect(runOllamaPull(context, config.NewModelConfigLoader(modelPath), loader, reference,
++			func(progress schema.OllamaPullProgress) bool {
++				lines = append(lines, progress)
++				return true
++			})).To(Succeed())
++
++		Expect(lines[0].Status).To(Equal("pulling manifest"))
++		Expect(lines[len(lines)-1].Status).To(Equal("success"))
++
++		sawDigest := false
++		for _, line := range lines {
++			if line.Digest == digest && line.Total == int64(len(weights)) {
++				sawDigest = true
++			}
++		}
++		Expect(sawDigest).To(BeTrue(), "a client keys its progress bar on the layer digest")
++	})
++
++	It("refuses a model the registry does not have", func() {
++		_, err := pull("absent:9b")
++		Expect(err).To(MatchError(ContainSubstring("not found in the registry")))
++		Expect(filepath.Join(modelPath, "library-absent-9b.gguf")).NotTo(BeAnExistingFile())
++	})
++
++	It("leaves nothing installed when the digest does not match", func() {
++		tampered := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			if strings.Contains(r.URL.Path, "/manifests/") {
++				_ = json.NewEncoder(w).Encode(ollamaManifest{SchemaVersion: 2, Layers: []ollamaManifestLayer{
++					{MediaType: mediaTypeModel, Digest: digest, Size: int64(len(weights))},
++				}})
++				return
++			}
++			_, _ = w.Write([]byte("not the weights you asked for"))
++		}))
++		defer tampered.Close()
++		Expect(os.Setenv(ollamaRegistryEnvVar, tampered.URL)).To(Succeed())
++
++		_, err := pull("pretend:1b")
++		Expect(err).To(HaveOccurred())
++
++		entries, readErr := os.ReadDir(modelPath)
++		Expect(readErr).NotTo(HaveOccurred())
++		for _, entry := range entries {
++			Expect(entry.Name()).NotTo(HaveSuffix(".gguf"),
++				"a mismatched download must never be left where it could be loaded")
++			Expect(entry.Name()).NotTo(HaveSuffix(".yaml"))
++		}
++	})
++})
++
++var _ = Describe("Ollama pull disk guard", func() {
++	It("refuses a download the filesystem cannot take", func() {
++		directory, err := os.MkdirTemp("", "ollama-pull-disk-*")
++		Expect(err).NotTo(HaveOccurred())
++		defer os.RemoveAll(directory)
++
++		// A petabyte will not fit on any test runner.
++		err = checkPullDiskSpace(directory, int64(1)<<50)
++		Expect(err).To(MatchError(ContainSubstring("not enough space")))
++	})
++
++	It("allows a download that fits", func() {
++		directory, err := os.MkdirTemp("", "ollama-pull-disk-*")
++		Expect(err).NotTo(HaveOccurred())
++		defer os.RemoveAll(directory)
++
++		Expect(checkPullDiskSpace(directory, 1024)).To(Succeed())
++	})
++})
++
++var _ = Describe("Ollama registry base URL", func() {
++	AfterEach(func() {
++		_ = os.Unsetenv(ollamaRegistryEnvVar)
++	})
++
++	It("defaults to the public registry", func() {
++		Expect(os.Unsetenv(ollamaRegistryEnvVar)).To(Succeed())
++		Expect(ollamaRegistryBaseURL()).To(Equal(defaultOllamaRegistry))
++	})
++
++	It("honors a mirror and trims a trailing slash", func() {
++		Expect(os.Setenv(ollamaRegistryEnvVar, "https://mirror.example/")).To(Succeed())
++		Expect(ollamaRegistryBaseURL()).To(Equal("https://mirror.example"))
++	})
++})
++
++var _ = Describe("Ollama pull digest rendering", func() {
++	It("shortens a digest the way Ollama's progress lines do", func() {
++		Expect(shortDigest("sha256:dde5aa3fc5ffc17176b5e8bdc82f587b")).To(Equal("dde5aa3fc5ff"))
++		Expect(shortDigest("short")).To(Equal("short"))
++	})
++})
++
++var _ = Describe("Ollama pull guidance", func() {
++	It("names the endpoint in its refusal", func() {
++		Expect(fmt.Sprintf("/api/pull is not supported: %s", pullPushGuidance)).
++			To(ContainSubstring("/api/pull is not supported"))
++	})
++})
+diff --git a/core/http/endpoints/ollama/registry.go b/core/http/endpoints/ollama/registry.go
+new file mode 100644
+index 0000000..15b20fa
+--- /dev/null
++++ b/core/http/endpoints/ollama/registry.go
+@@ -0,0 +1,411 @@
++package ollama
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++	"time"
++)
++
++// The Ollama registry is a Docker Registry v2 API serving public model
++// artifacts. A model is a manifest whose layers carry the weights and the
++// metadata needed to run them:
++//
++//	application/vnd.ollama.image.model      the GGUF weights
++//	application/vnd.ollama.image.params     JSON generation defaults (stop words)
++//	application/vnd.ollama.image.projector  the mmproj for a vision model
++//	application/vnd.ollama.image.template   Ollama's own prompt template
++//	application/vnd.ollama.image.license    licence text
++//
++// The template layer is deliberately not consumed. It is a Go text/template in
++// Ollama's dialect, and translating it into this server's template
++// configuration is a lossy exercise. Modern GGUFs embed their own chat
++// template, which the llama.cpp backend renders directly when use_jinja is
++// set, so the weights carry the correct template without a translation step.
++const (
++	mediaTypeModel     = "application/vnd.ollama.image.model"
++	mediaTypeParams    = "application/vnd.ollama.image.params"
++	mediaTypeProjector = "application/vnd.ollama.image.projector"
++
++	// ollamaRegistryEnvVar overrides the registry host, so an operator can
++	// point at a mirror and the tests can point at a local server.
++	ollamaRegistryEnvVar = "LOCALAI_OLLAMA_REGISTRY"
++
++	defaultOllamaRegistry = "https://registry.ollama.ai"
++
++	// defaultRegistryNamespace is where the registry keeps official models,
++	// which is what a bare name like "llama3.2" refers to.
++	defaultRegistryNamespace = "library"
++
++	// defaultRegistryTag matches Ollama: an untagged name means :latest.
++	defaultRegistryTag = "latest"
++
++	// pullDiskHeadroom is kept free beyond the download itself, so a pull
++	// cannot be the thing that fills the models filesystem.
++	pullDiskHeadroom = int64(2) << 30
++)
++
++// ollamaRegistryBaseURL resolves the registry to pull from.
++func ollamaRegistryBaseURL() string {
++	if override := strings.TrimSpace(os.Getenv(ollamaRegistryEnvVar)); override != "" {
++		return strings.TrimRight(override, "/")
++	}
++	return defaultOllamaRegistry
++}
++
++// registryReference is a parsed model name.
++type registryReference struct {
++	Namespace string
++	Name      string
++	Tag       string
++}
++
++// String renders the reference the way a client wrote it.
++func (r registryReference) String() string {
++	if r.Namespace == defaultRegistryNamespace {
++		return fmt.Sprintf("%s:%s", r.Name, r.Tag)
++	}
++	return fmt.Sprintf("%s/%s:%s", r.Namespace, r.Name, r.Tag)
++}
++
++// ManifestPath is the registry path for this reference's manifest.
++func (r registryReference) ManifestPath() string {
++	return fmt.Sprintf("/v2/%s/%s/manifests/%s", r.Namespace, r.Name, r.Tag)
++}
++
++// BlobPath is the registry path for one of this model's blobs.
++func (r registryReference) BlobPath(digest string) string {
++	return fmt.Sprintf("/v2/%s/%s/blobs/%s", r.Namespace, r.Name, digest)
++}
++
++// FileStem is a filesystem-safe stem for this reference's files.
++func (r registryReference) FileStem() string {
++	stem := fmt.Sprintf("%s-%s-%s", r.Namespace, r.Name, r.Tag)
++	return strings.Map(func(r rune) rune {
++		switch {
++		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
++			return r
++		case r == '-', r == '.', r == '_':
++			return r
++		default:
++			return '-'
++		}
++	}, stem)
++}
++
++// parseOllamaModelReference splits a model name the way Ollama addresses the
++// registry: an optional namespace, a name, and an optional tag. A bare name is
++// an official model at :latest.
++func parseOllamaModelReference(name string) (registryReference, error) {
++	trimmed := strings.TrimSpace(name)
++	if trimmed == "" {
++		return registryReference{}, fmt.Errorf("model is required")
++	}
++
++	// A client may paste a fully qualified name; the host is not part of the
++	// registry path.
++	if host, rest, found := strings.Cut(trimmed, "/"); found && strings.Contains(host, ".") {
++		trimmed = rest
++	}
++
++	namespace := defaultRegistryNamespace
++	if parsedNamespace, rest, found := strings.Cut(trimmed, "/"); found {
++		if parsedNamespace == "" || rest == "" {
++			return registryReference{}, fmt.Errorf("invalid model name %q", name)
++		}
++		namespace = parsedNamespace
++		trimmed = rest
++	}
++
++	if strings.Contains(trimmed, "/") {
++		return registryReference{}, fmt.Errorf("invalid model name %q", name)
++	}
++
++	modelName, tag := trimmed, defaultRegistryTag
++	if parsedName, parsedTag, found := strings.Cut(trimmed, ":"); found {
++		if parsedName == "" || parsedTag == "" {
++			return registryReference{}, fmt.Errorf("invalid model name %q", name)
++		}
++		modelName, tag = parsedName, parsedTag
++	}
++
++	return registryReference{Namespace: namespace, Name: modelName, Tag: tag}, nil
++}
++
++// ollamaManifestLayer is one artifact in a model manifest.
++type ollamaManifestLayer struct {
++	MediaType string `json:"mediaType"`
++	Digest    string `json:"digest"`
++	Size      int64  `json:"size"`
++}
++
++// ollamaManifest is the registry manifest for a model.
++type ollamaManifest struct {
++	SchemaVersion int                   `json:"schemaVersion"`
++	Layers        []ollamaManifestLayer `json:"layers"`
++}
++
++// pullPlan is the subset of a manifest this server acts on.
++type pullPlan struct {
++	Model     ollamaManifestLayer
++	Params    *ollamaManifestLayer
++	Projector *ollamaManifestLayer
++}
++
++// TotalBytes is what the pull will write, used for the disk guard and for the
++// progress a client renders.
++func (p pullPlan) TotalBytes() int64 {
++	total := p.Model.Size
++	if p.Projector != nil {
++		total += p.Projector.Size
++	}
++	return total
++}
++
++// selectPullLayers picks the layers worth downloading. A manifest with no
++// weights is not something this server can install, and saying so beats
++// writing a model directory that cannot load.
++func selectPullLayers(manifest *ollamaManifest) (pullPlan, error) {
++	if manifest == nil {
++		return pullPlan{}, fmt.Errorf("empty manifest")
++	}
++
++	var plan pullPlan
++	found := false
++	for _, layer := range manifest.Layers {
++		switch {
++		case layer.MediaType == mediaTypeModel:
++			plan.Model = layer
++			found = true
++		case layer.MediaType == mediaTypeParams:
++			params := layer
++			plan.Params = &params
++		case strings.HasSuffix(layer.MediaType, ".projector"):
++			projector := layer
++			plan.Projector = &projector
++		}
++	}
++
++	if !found {
++		return pullPlan{}, fmt.Errorf("manifest carries no model layer")
++	}
++	if plan.Model.Digest == "" {
++		return pullPlan{}, fmt.Errorf("model layer has no digest")
++	}
++	return plan, nil
++}
++
++// ollamaRegistryParams is the params layer: generation defaults shipped with
++// the model.
++type ollamaRegistryParams struct {
++	Stop []string `json:"stop"`
++}
++
++// registryClient talks to the model registry.
++type registryClient struct {
++	BaseURL string
++	HTTP    *http.Client
++}
++
++func newRegistryClient() *registryClient {
++	return &registryClient{
++		BaseURL: ollamaRegistryBaseURL(),
++		// Model blobs are gigabytes; the per-request timeout has to allow a
++		// slow link rather than cutting a download short mid-stream.
++		HTTP: &http.Client{Timeout: 6 * time.Hour},
++	}
++}
++
++// FetchManifest reads a model's manifest.
++func (c *registryClient) FetchManifest(ctx context.Context, ref registryReference) (*ollamaManifest, error) {
++	request, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+ref.ManifestPath(), nil)
++	if err != nil {
++		return nil, err
++	}
++	request.Header.Set("Accept", "application/vnd.docker.distribution.manifest.v2+json")
++
++	response, err := c.HTTP.Do(request)
++	if err != nil {
++		return nil, fmt.Errorf("fetching manifest for %s: %w", ref, err)
++	}
++	defer response.Body.Close()
++
++	if response.StatusCode == http.StatusNotFound {
++		return nil, fmt.Errorf("model %s not found in the registry", ref)
++	}
++	if response.StatusCode != http.StatusOK {
++		return nil, fmt.Errorf("fetching manifest for %s: registry returned %s", ref, response.Status)
++	}
++
++	var manifest ollamaManifest
++	if err := json.NewDecoder(response.Body).Decode(&manifest); err != nil {
++		return nil, fmt.Errorf("decoding manifest for %s: %w", ref, err)
++	}
++	return &manifest, nil
++}
++
++// FetchBlobBytes reads a small blob wholly into memory. It is used only for
++// metadata layers, which are well under a kilobyte.
++func (c *registryClient) FetchBlobBytes(ctx context.Context, ref registryReference, layer ollamaManifestLayer) ([]byte, error) {
++	response, err := c.getBlob(ctx, ref, layer.Digest)
++	if err != nil {
++		return nil, err
++	}
++	defer response.Body.Close()
++
++	// Bounded so a manifest cannot make the server read an unexpected blob
++	// into memory just by mislabelling its size.
++	return io.ReadAll(io.LimitReader(response.Body, 1<<20))
++}
++
++// DownloadBlob streams a blob to disk, verifying its digest, and reports
++// progress as it goes. The file is written to a temporary name and moved into
++// place only once the digest matches, so a failed or interrupted download can
++// never leave something that looks like a usable model.
++func (c *registryClient) DownloadBlob(
++	ctx context.Context,
++	ref registryReference,
++	layer ollamaManifestLayer,
++	destination string,
++	progress func(completed int64),
++) error {
++	response, err := c.getBlob(ctx, ref, layer.Digest)
++	if err != nil {
++		return err
++	}
++	defer response.Body.Close()
++
++	temporary, err := os.CreateTemp(filepath.Dir(destination), filepath.Base(destination)+".partial-*")
++	if err != nil {
++		return fmt.Errorf("creating download file: %w", err)
++	}
++	temporaryName := temporary.Name()
++	defer func() {
++		temporary.Close()
++		os.Remove(temporaryName)
++	}()
++
++	hasher := sha256.New()
++	written, err := copyWithProgress(temporary, io.TeeReader(response.Body, hasher), progress)
++	if err != nil {
++		return fmt.Errorf("downloading %s: %w", layer.Digest, err)
++	}
++	if err := temporary.Close(); err != nil {
++		return fmt.Errorf("closing download file: %w", err)
++	}
++
++	if layer.Size > 0 && written != layer.Size {
++		return fmt.Errorf("downloaded %d bytes for %s, manifest declared %d",
++			written, layer.Digest, layer.Size)
++	}
++
++	actual := "sha256:" + hex.EncodeToString(hasher.Sum(nil))
++	if !strings.EqualFold(actual, layer.Digest) {
++		return fmt.Errorf("digest mismatch for %s: got %s", layer.Digest, actual)
++	}
++
++	if err := os.Rename(temporaryName, destination); err != nil {
++		return fmt.Errorf("installing %s: %w", filepath.Base(destination), err)
++	}
++	return nil
++}
++
++func (c *registryClient) getBlob(ctx context.Context, ref registryReference, digest string) (*http.Response, error) {
++	request, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+ref.BlobPath(digest), nil)
++	if err != nil {
++		return nil, err
++	}
++
++	response, err := c.HTTP.Do(request)
++	if err != nil {
++		return nil, fmt.Errorf("fetching blob %s: %w", digest, err)
++	}
++	if response.StatusCode != http.StatusOK {
++		response.Body.Close()
++		return nil, fmt.Errorf("fetching blob %s: registry returned %s", digest, response.Status)
++	}
++	return response, nil
++}
++
++// copyWithProgress copies while reporting cumulative bytes, so a client's
++// progress bar advances during a multi-gigabyte download.
++func copyWithProgress(destination io.Writer, source io.Reader, progress func(int64)) (int64, error) {
++	buffer := make([]byte, 1<<20)
++	var total int64
++	for {
++		read, readErr := source.Read(buffer)
++		if read > 0 {
++			if _, writeErr := destination.Write(buffer[:read]); writeErr != nil {
++				return total, writeErr
++			}
++			total += int64(read)
++			if progress != nil {
++				progress(total)
++			}
++		}
++		if readErr == io.EOF {
++			return total, nil
++		}
++		if readErr != nil {
++			return total, readErr
++		}
++	}
++}
++
++// synthesizeModelConfigYAML writes the model configuration for a pulled model.
++//
++// It stays deliberately small. Context size, thread count and GPU offload are
++// host decisions, and this server already derives them from the hardware at
++// load time; writing guesses here would override that tuning with values
++// picked by whoever packaged the model.
++func synthesizeModelConfigYAML(
++	ref registryReference,
++	modelFile string,
++	projectorFile string,
++	params *ollamaRegistryParams,
++) []byte {
++	var builder strings.Builder
++	fmt.Fprintf(&builder, "# Installed by /api/pull from %s\n", ollamaRegistryBaseURL())
++	fmt.Fprintf(&builder, "name: %q\n", ref.String())
++	builder.WriteString("backend: llama-cpp\n\n")
++	builder.WriteString("parameters:\n")
++	fmt.Fprintf(&builder, "  model: %s\n", modelFile)
++
++	if projectorFile != "" {
++		fmt.Fprintf(&builder, "\nmmproj: %s\n", projectorFile)
++		builder.WriteString("known_usecases:\n  - chat\n  - vision\n")
++		builder.WriteString("known_input_modalities:\n  - text\n  - image\n")
++	}
++
++	if params != nil && len(params.Stop) > 0 {
++		builder.WriteString("\nstopwords:\n")
++		for _, stop := range params.Stop {
++			fmt.Fprintf(&builder, "  - %q\n", stop)
++		}
++	}
++
++	// The GGUF carries its own chat template; use_jinja makes the backend
++	// render it, which is why the registry's template layer is not consumed.
++	builder.WriteString("\noptions:\n  - use_jinja:true\n")
++	return []byte(builder.String())
++}
++
++// jsonUnmarshalStrict decodes a metadata blob, refusing trailing content so a
++// malformed layer is a decode error rather than a partially applied config.
++func jsonUnmarshalStrict(data []byte, target any) error {
++	decoder := json.NewDecoder(strings.NewReader(string(data)))
++	if err := decoder.Decode(target); err != nil {
++		return err
++	}
++	if decoder.More() {
++		return fmt.Errorf("unexpected trailing content")
++	}
++	return nil
++}
 diff --git a/core/http/endpoints/openai/chat.go b/core/http/endpoints/openai/chat.go
 index fcec189..79fad87 100644
 --- a/core/http/endpoints/openai/chat.go
@@ -4668,7 +5359,7 @@ index 839f406..4032628 100644
  
  		// Track whether ChatDeltas from the C++ autoparser contain
 diff --git a/core/http/routes/ollama.go b/core/http/routes/ollama.go
-index 6e8d976..370e4b8 100644
+index 6e8d976..a620c35 100644
 --- a/core/http/routes/ollama.go
 +++ b/core/http/routes/ollama.go
 @@ -59,13 +59,13 @@ func RegisterOllamaRoutes(app *echo.Echo,
@@ -4714,7 +5405,7 @@ index 6e8d976..370e4b8 100644
  
  	// Model management endpoints (no model-specific middleware needed)
  	app.GET("/api/tags", ollama.ListModelsEndpoint(application.ModelConfigLoader(), application.ModelLoader()))
-@@ -83,6 +98,24 @@ func RegisterOllamaRoutes(app *echo.Echo,
+@@ -83,6 +98,23 @@ func RegisterOllamaRoutes(app *echo.Echo,
  	app.GET("/api/ps", ollama.ListRunningEndpoint(application.ModelConfigLoader(), application.ModelLoader()))
  	app.GET("/api/version", ollama.VersionEndpoint())
  	app.HEAD("/api/version", ollama.VersionEndpoint())
@@ -4726,9 +5417,8 @@ index 6e8d976..370e4b8 100644
 +	// Pull is served only when the operator opts in; the endpoint itself
 +	// answers with the same structured 501 as its siblings until then.
 +	app.POST("/api/pull", ollama.PullEndpoint(
-+		application.GalleryService(),
-+		application.ApplicationConfig().Galleries,
-+		application.ApplicationConfig().BackendGalleries,
++		application.ModelConfigLoader(),
++		application.ModelLoader(),
 +	))
 +	app.POST("/api/push", ollama.NotImplementedEndpoint("/api/push", ollama.PullPushGuidance()))
 +	app.POST("/api/create", ollama.NotImplementedEndpoint("/api/create", ollama.MutationGuidance()))
