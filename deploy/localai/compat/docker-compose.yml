@@ -8,11 +8,12 @@ services:
     ports:
       - "127.0.0.1:11435:8080"
     volumes:
-      - /opt/localai/compat-models:/models:ro
+      - /opt/localai/compat-models:/models:${LOCALAI_MODELS_MOUNT_MODE:-ro}
       - /opt/localai/backends:/backends:ro
       - /opt/localai/compat-data:/data
       - /opt/localai/compat-configuration:/configuration
     environment:
+      LOCALAI_OLLAMA_ENABLE_PULL: "${LOCALAI_OLLAMA_ENABLE_PULL:-false}"
       LOCALAI_AUTOLOAD_BACKEND_GALLERIES: "false"
       LOCALAI_AUTOLOAD_GALLERIES: "false"
       LOCALAI_AUTO_UPGRADE_BACKENDS: "false"

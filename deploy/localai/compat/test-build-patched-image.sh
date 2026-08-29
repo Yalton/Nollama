@@ -144,6 +144,12 @@ jq -e --arg image_tag "$IMAGE_TAG" '
       and .[0].target == 8080
     ))
   and ($service.environment.LOCALAI_MAX_ACTIVE_BACKENDS == "1")
+  # Pull writes into /models, so both switches must default to the safe side:
+  # the route refused, and the model mount read-only.
+  and ($service.environment.LOCALAI_OLLAMA_ENABLE_PULL == "false")
+  and ($service.volumes | any(
+      .target == "/models" and .read_only == true
+    ))
   and ($service.environment.LOCALAI_MAX_CONCURRENT_BACKEND_REQUESTS == "1")
 ' "$compose_config" >/dev/null
 
