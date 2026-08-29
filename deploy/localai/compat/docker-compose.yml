@@ -18,7 +18,11 @@ services:
       LOCALAI_AUTOLOAD_GALLERIES: "false"
       LOCALAI_AUTO_UPGRADE_BACKENDS: "false"
       LOCALAI_FORCE_META_BACKEND_CAPABILITY: "nvidia"
-      LOCALAI_MAX_ACTIVE_BACKENDS: "1"
+      # An agent client uses two models at once: a main model for the work and
+      # a small one for session titles. With a single active backend the second
+      # evicts the first, and the two requests cancel each other's loads in a
+      # loop. Ollama keeps both resident when VRAM allows.
+      LOCALAI_MAX_ACTIVE_BACKENDS: "${LOCALAI_MAX_ACTIVE_BACKENDS:-1}"
       # Clients issue concurrent requests for a single turn: Open WebUI sends
       # the completion and its title generation at once. A gate of 1 rejects
       # the second with a 500, where Ollama would queue it. The backend is
