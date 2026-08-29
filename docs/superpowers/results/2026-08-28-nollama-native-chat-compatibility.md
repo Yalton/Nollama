@@ -552,3 +552,134 @@ image, volume or running container was touched.
 - `context`, `suffix` and `template` on `/api/generate` are refused by design;
 - the root discovery gate row asserts a JSON shape against an endpoint that
   returns plain text by design.
+
+---
+
+# Addendum: pulling from the Ollama registry
+
+**Date:** 2026-08-29
+**Image:** `sha256:5e500aa7fc6b83bce1692ab68bd04b8779a4523268429deeb3b07dd30f7877c7`
+**Source commit:** unchanged, `f7ad3f70eb5d8a0ddf80e08557f0d7df28cf032e`
+**Harness run id:** `20260829T050710Z`
+**Ledger:** 139 PASS / 35 BLOCKED, zero resource-exhausted rows
+
+## Correcting the previous entry
+
+The `/api/pull` recorded in the previous addendum did not do what a client
+needs. It passed the requested name to LocalAI's gallery installer, which
+matches exactly (`gallery.go:252-266`) against its own element names. Clients
+send `llama3.2:3b`; LocalAI galleries use ids like `llama-3.2-3b-instruct`.
+Nothing a client asked for could ever have matched. The route was wired
+correctly to the wrong catalogue.
+
+## Pulling from the registry clients actually mean
+
+`registry.ollama.ai` is a public Docker Registry v2 API. A model's manifest
+lists a `application/vnd.ollama.image.model` layer carrying the GGUF, plus
+small `params` and `projector` layers. `/api/pull` now fetches from it.
+
+Verified end to end against the live registry, not a test double:
+
+~~~text
+POST /api/pull {"model":"llama3.2:1b","stream":true}
+  {"status":"pulling manifest"}
+  {"status":"pulling 74701a8c35f6","digest":"sha256:74701a8c…","total":1321082688}
+  … {"completed":1321082688,"total":1321082688}
+  {"status":"writing manifest"}
+  {"status":"success"}
+
+installed: library-llama3.2-1b.gguf   1321082688 bytes
+/api/tags: {"name":"llama3.2:1b","size":1321082688,"digest":"sha256:8a8c9110…"}
+/api/generate llama3.2:1b -> {"response":"OK","done_reason":"stop"}
+~~~
+
+The pulled model was removed afterwards; the staged set is back to four GGUFs.
+
+**The template layer is deliberately not consumed.** It is a Go text/template
+in Ollama's dialect and translating it into this server's template
+configuration is lossy. Modern GGUFs embed their own chat template, which the
+backend renders when `use_jinja` is set, so the weights carry the correct
+template with no translation step.
+
+**The synthesized configuration stays small on purpose.** Context size, thread
+count and GPU offload are host decisions this server already derives from the
+hardware at load time; writing guesses would override that tuning with values
+chosen by whoever packaged the model.
+
+**Downloads are staged and verified.** Content is written to a temporary file
+while hashing and moved into place only once the digest matches the manifest,
+so an interrupted or tampered download cannot leave something loadable. A disk
+guard refuses a pull the models filesystem cannot take.
+
+**Two switches, both defaulting to the safe side**, and both asserted by the
+build test so neither drifts open unnoticed: `LOCALAI_OLLAMA_ENABLE_PULL`
+leaves the route refused, and `LOCALAI_MODELS_MOUNT_MODE` leaves `/models`
+read-only. Pull writes into `/models`, so enabling one without the other gives
+a pull that fails after the download. `LOCALAI_OLLAMA_REGISTRY` points at a
+mirror. This qualification ran in the default posture: pull refused, mount
+read-only.
+
+## A defect only the live registry exposed
+
+The first real pull emitted **81,969** NDJSON progress lines for one 1.3 GB
+model. The HTTP body arrives in reads far smaller than the copy buffer, and
+progress was reported on every read. The test double served correct content
+too promptly to expose it.
+
+Progress is now reported at most every 250ms. The same pull emits **71** lines
+and the final one still reaches `total` exactly:
+
+~~~text
+{"completed":1321082688,"total":1321082688}
+~~~
+
+## Ledger
+
+| Gate | PASS | BLOCKED |
+| --- | ---: | ---: |
+| context | 0 | 12 |
+| discovery | 8 | 1 |
+| embeddings | 9 | 0 |
+| errors | 3 | 0 |
+| framing | 4 | 0 |
+| generate | 13 | 2 |
+| management | 7 | 0 |
+| metadata | 5 | 0 |
+| show | 6 | 0 |
+| structured_json | 10 | 10 |
+| structured_schema | 10 | 10 |
+| survival | 3 | 0 |
+| tools | 52 | 0 |
+| vision | 6 | 0 |
+| vision_negative | 3 | 0 |
+| **total** | **139** | **35** |
+
+All 35 blocked rows are the two documented causes plus the known harness-shape
+issue: 22 the gpt-oss grammar limit, 12 context qualification, 1 the root
+discovery endpoint. Nothing unexplained, and no resource-exhausted rows.
+
+## Note on GPU contention
+
+An earlier attempt at this run reported 109 blocked. The card was holding
+production Ollama with a model loaded plus two other workloads, leaving the
+staging container almost no VRAM. The cooldown classifier added earlier did its
+job: 88 rows read as `resource_exhausted` rather than as fabricated contract
+failures, so the cause was legible immediately.
+
+The qualifying run above was taken with the card clear. A TTS container holding
+5.4 GB was stopped for the duration with the operator's approval and restarted
+afterwards; it came back running with its `unless-stopped` policy intact and a
+restart count of zero.
+
+## Isolation
+
+~~~text
+LISTEN 0 4096 0.0.0.0:11434  0.0.0.0:*
+LISTEN 0 4096    [::]:11434     [::]:*
+
+localai-compat removed
+production up=running restarts=0 image=ollama/ollama:0.32.12
+{"version":"0.32.12"} models=10
+chatterbox-tts status=running restartPolicy=unless-stopped restarts=0
+staged models: 4 GGUFs, unchanged
+~~~
