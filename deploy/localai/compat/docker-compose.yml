@@ -31,7 +31,15 @@ services:
       # a small one for session titles. With a single active backend the second
       # evicts the first, and the two requests cancel each other's loads in a
       # loop. Ollama keeps both resident when VRAM allows.
-      LOCALAI_MAX_ACTIVE_BACKENDS: "${LOCALAI_MAX_ACTIVE_BACKENDS:-2}"
+      # Default 1. Two resident backends is what an agent client needs -- it
+      # uses a main model plus a small one for titles, and with a limit of 1
+      # they evict each other and the client retries forever. But two *large*
+      # models do not fit one consumer card: with a 20 GB model resident, a
+      # 12 GB load fails, and the reclaimer cannot prevent it because it
+      # reacts to usage rather than predicting an incoming load.
+      #
+      # Set 2 when the second model is small and both fit in VRAM at once.
+      LOCALAI_MAX_ACTIVE_BACKENDS: "${LOCALAI_MAX_ACTIVE_BACKENDS:-1}"
       # Allowing two resident models is what agent clients need, but two large
       # ones do not fit a single consumer card: a 20 GB model staying resident
       # while a 12 GB one loads exhausts 24 GB and every request for the second
