@@ -1074,7 +1074,19 @@ gate_contexts() {
 
 gate_discovery_and_survival() {
   local route response payload stream_response cancellation_pid
-  for route in / /api/version /api/tags /api/ps /v1/models; do
+  # The root endpoint is a plain-text heartbeat in Ollama, not JSON. Asserting
+  # a JSON object against it blocked a row for years of runs while the server
+  # was answering exactly as Ollama does. Each route is checked against its own
+  # contract.
+  response="$tmp_root/discovery-root.txt"
+  if request_expect_2xx GET / /dev/null "$response" \
+    && grep -Fq 'Ollama is running' "$response"; then
+    record_body_result discovery - / 1 PASS "$response" - - - -
+  else
+    record_body_result discovery - / 1 BLOCKED "$response" - - - contract_failure
+  fi
+
+  for route in /api/version /api/tags /api/ps /v1/models; do
     response="$tmp_root/discovery-${route//\//_}.json"
     if request_expect_2xx GET "$route" /dev/null "$response" && jq -e 'type == "object"' "$response" >/dev/null; then
       record_body_result discovery - "$route" 1 PASS "$response" - - - -
