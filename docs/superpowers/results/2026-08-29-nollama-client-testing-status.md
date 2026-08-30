@@ -129,3 +129,67 @@ competing for the card. Pinning `small_model` alongside `model` removed it.
 | Vision on qwen through a client | GPU, 20.7 GB |
 | Continue.dev, Aider, Home Assistant, Obsidian | never attempted |
 | Sustained stability beyond about 30 minutes | time |
+
+## Blocker re-verification on the master-built backend (2026-08-30)
+
+The three blockers recorded earlier were all measured against the llama.cpp
+pinned by LocalAI v4.9.0 (b6122, 2025-08-09). They were re-run against the
+backend built from LocalAI master, which carries a 2026-08 llama.cpp, to
+separate "stale runtime" from "genuinely unsupported".
+
+| Blocker | Status on the new backend | Evidence |
+| --- | --- | --- |
+| DeepSeek-V4-Flash unsupported | resolved | loads and answers on both `/api/chat` and `/api/generate`, streaming and reasoning intact |
+| `gpt-oss:20b` cannot use JSON grammars | still failing, and not a staleness problem | see below |
+| `qwen3-vl` fails to load | still failing | rejected by a 2026-08 llama.cpp as well; the GGUF appears to target Ollama's own engine |
+
+### gpt-oss grammars
+
+The failure survives the runtime upgrade, so the earlier attribution to an
+outdated llama.cpp was wrong. What the request returns is:
+
+```
+constrained output failed for model "gpt-oss:20b"; the backend may not support
+grammars for this model: rpc error: code = Unknown desc = Unexpected error in
+RPC handling
+```
+
+`Unexpected error in RPC handling` is gRPC's generic message for a C++
+exception escaping the handler, so the underlying `what()` never reaches the
+logs. The model itself loads first and is evicted normally afterwards, which
+places the throw in the grammar path rather than in load.
+
+Three model-side variables were eliminated by testing one at a time, all with
+the same JSON schema:
+
+| Variant | Result |
+| --- | --- |
+| `reasoning_format:auto`, no `use_jinja` | fails |
+| `use_jinja:true`, `reasoning_format:none` | fails |
+| `use_jinja:true`, `reasoning_format:auto` | fails |
+
+So neither the Jinja template path nor the harmony reasoning format is what
+throws. The same schema on the same backend succeeds on other models:
+
+| Model | Result |
+| --- | --- |
+| `llama3.2:3b` | `{"city": "Paris"}` |
+| `qwen3:14b` | `{"city": "Paris"}` |
+
+Grammar support is therefore intact backend-wide and the defect is specific to
+the gpt-oss MXFP4 weights. Everything else on gpt-oss still works, including
+tool calling, which is the feature most clients actually reach for:
+
+```json
+[{"function": {"name": "get_weather", "arguments": {"city": "Tokyo"}}}]
+```
+
+The practical cost is narrow: a client that pins `format`/`response_format` to a
+JSON schema *and* selects gpt-oss gets a 500. Any other model serves that
+request, and gpt-oss serves every non-grammar request.
+
+### Caveat on these numbers
+
+Staging currently points at `/opt/localai/backends-test`, the master-built
+backend. The 140/34 compatibility ledger was measured on the pinned backend and
+has not been re-run here, so the two sets of results describe different runtimes.
