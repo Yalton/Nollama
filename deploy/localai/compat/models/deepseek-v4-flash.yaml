@@ -1,0 +1,43 @@
+# DeepSeek-V4-Flash (256 experts, 6 active per token) on a single 24 GB card.
+#
+# The split is the whole point of a sparse mixture: attention and the dense
+# weights sit on the GPU, and only the expert FFN tensors stay in RAM, where the
+# 88 GB of weights are memory-mapped out of the page cache.
+#
+# n_cpu_moe:N leaves the experts of the first N layers on CPU and keeps the rest
+# on the GPU, so N is a VRAM dial. Measured on a 4090 (24564 MiB) at ctx 4096:
+#
+#   gpu_layers: 0     0.78 tok/s    1.6 GB   pure CPU -- do not use
+#   cpu_moe:true      1.19 tok/s    8.4 GB   every expert on CPU
+#   n_cpu_moe:36      1.46 tok/s   20.1 GB
+#   n_cpu_moe:35      1.68 tok/s   22.3 GB   <- 2.2 GB spare for KV growth
+#   n_cpu_moe:34      1.66 tok/s   23.2 GB   fits, but no headroom left
+#   n_cpu_moe:32        OOM at load
+#
+# Retune N downward on a larger card and upward for a longer context_size; the
+# KV cache grows with context and comes out of the same budget.
+#
+# Requires a llama.cpp backend newer than the v4.9.0 pin (b6122, 2025-08-09),
+# which predates this architecture. See docs/BACKENDS.md.
+name: "deepseek-v4-flash"
+backend: llama-cpp
+
+parameters:
+  model: deepseek-v4-flash/DeepSeek-V4-Flash-0731-UD-IQ1_S-00001-of-00003.gguf
+
+context_size: 4096
+threads: 12
+f16: true
+gpu_layers: 999
+
+known_usecases:
+  - chat
+known_input_modalities:
+  - text
+
+options:
+  - use_jinja:true
+  - n_cpu_moe:35
+
+tools_supported: true
+thinking_supported: true
