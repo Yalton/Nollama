@@ -32,6 +32,18 @@ services:
       # evicts the first, and the two requests cancel each other's loads in a
       # loop. Ollama keeps both resident when VRAM allows.
       LOCALAI_MAX_ACTIVE_BACKENDS: "${LOCALAI_MAX_ACTIVE_BACKENDS:-2}"
+      # Allowing two resident models is what agent clients need, but two large
+      # ones do not fit a single consumer card: a 20 GB model staying resident
+      # while a 12 GB one loads exhausts 24 GB and every request for the second
+      # model fails. The reclaimer evicts when VRAM crosses the threshold, and
+      # size-aware ordering evicts the largest first, which keeps the small
+      # utility model an agent uses for titles and drops the big one.
+      LOCALAI_MEMORY_RECLAIMER: "${LOCALAI_MEMORY_RECLAIMER:-true}"
+      # 0.95 is LocalAI's own default and the right floor here: the largest
+      # model plus its projector occupies 84% of a 24 GB card on its own, so a
+      # tighter threshold evicts the very model a request is loading.
+      LOCALAI_MEMORY_RECLAIMER_THRESHOLD: "${LOCALAI_MEMORY_RECLAIMER_THRESHOLD:-0.95}"
+      LOCALAI_SIZE_AWARE_EVICTION: "${LOCALAI_SIZE_AWARE_EVICTION:-true}"
       # Clients issue concurrent requests for a single turn: Open WebUI sends
       # the completion and its title generation at once. A gate of 1 rejects
       # the second with a 500, where Ollama would queue it. The backend is
