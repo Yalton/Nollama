@@ -17,6 +17,28 @@
 # Retune N downward on a larger card and upward for a longer context_size; the
 # KV cache grows with context and comes out of the same budget.
 #
+# Context is cheap on this model because it uses latent attention
+# (head_count_kv 1), so the KV cache measures about 28.5 KB/token rather than
+# the ~86 KB a conventional 43-layer model of this width would need. Measured
+# again at ctx 262144, where the KV cache costs roughly 6.5 GB:
+#
+#   ctx   4096, n_cpu_moe:35    1.68 tok/s   22.3 GB
+#   ctx 262144, n_cpu_moe:36    1.53 tok/s   22.4 GB
+#   ctx 262144, n_cpu_moe:37    1.49 tok/s   20.8 GB
+#   ctx 262144, n_cpu_moe:39    1.39 tok/s   17.6 GB
+#
+# 64x the context costs about 9% of generation throughput, so the long context
+# is worth taking. The model is trained at 65536 and YaRN-extended to 1048576;
+# 262144 is chosen because it fits the card with headroom, not because the
+# weights stop there.
+#
+# Prefill, not generation, is the limit at this size: about 113 tok/s measured
+# cold, so a 24k-token prompt takes roughly 3.6 minutes before the first token.
+# Repeat turns over the same prefix reuse llama.cpp's prompt cache and skip it
+# (2.1s for the same 24482 tokens), so conversation is far cheaper than the
+# cold number suggests. Retrieval at depth was verified: a needle placed at the
+# midpoint of a 24482-token prompt was recalled exactly.
+#
 # Requires a llama.cpp backend newer than the v4.9.0 pin (b6122, 2025-08-09),
 # which predates this architecture. See docs/BACKENDS.md.
 name: "deepseek-v4-flash"
@@ -25,7 +47,7 @@ backend: llama-cpp
 parameters:
   model: deepseek-v4-flash/DeepSeek-V4-Flash-0731-UD-IQ1_S-00001-of-00003.gguf
 
-context_size: 4096
+context_size: 262144
 threads: 12
 f16: true
 gpu_layers: 999
@@ -37,7 +59,7 @@ known_input_modalities:
 
 options:
   - use_jinja:true
-  - n_cpu_moe:35
+  - n_cpu_moe:36
 
 tools_supported: true
 thinking_supported: true
