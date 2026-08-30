@@ -1617,7 +1617,7 @@ index 2d7428b..2358999 100644
 +	return allEmbeddings, promptEvalCount, nil
 +}
 diff --git a/core/http/endpoints/ollama/generate.go b/core/http/endpoints/ollama/generate.go
-index b098b97..d9f5e87 100644
+index b098b97..1b4ff06 100644
 --- a/core/http/endpoints/ollama/generate.go
 +++ b/core/http/endpoints/ollama/generate.go
 @@ -11,11 +11,15 @@ import (
@@ -1637,17 +1637,39 @@ index b098b97..d9f5e87 100644
  func GenerateEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator *templates.Evaluator, appConfig *config.ApplicationConfig) echo.HandlerFunc {
  	return func(c echo.Context) error {
  		input, ok := c.Get(middleware.CONTEXT_LOCALS_KEY_LOCALAI_REQUEST).(*schema.OllamaGenerateRequest)
-@@ -28,7 +32,8 @@ func GenerateEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evalu
+@@ -28,14 +32,29 @@ func GenerateEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evalu
  			return ollamaError(c, 400, "model configuration not found")
  		}
  
 -		// Handle empty prompt — return immediately with "load" reason
-+		// An empty prompt is Ollama's model-preload request: it loads the
-+		// model and reports "load" without generating.
++		// An empty prompt is Ollama's model lifecycle request. With no
++		// keep_alive, or a positive one, it preloads and reports "load"; with
++		// keep_alive 0 it unloads and reports "unload". Returning early
++		// without reading keep_alive meant the standard way a client frees
++		// VRAM did nothing and still answered "load".
  		if input.Prompt == "" {
++			lifecycle, err := parseOllamaKeepAlive(input.KeepAlive)
++			if err != nil {
++				return ollamaError(c, 400, err.Error())
++			}
++
++			reason := "load"
++			if lifecycle.directive.requiresUnload() {
++				applyOllamaKeepAlive(lifecycle, ml, cfg.Name)
++				reason = "unload"
++			}
++
  			resp := schema.OllamaGenerateResponse{
  				Model:      input.Model,
-@@ -47,133 +52,194 @@ func GenerateEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evalu
+ 				CreatedAt:  time.Now().UTC(),
+ 				Response:   "",
+ 				Done:       true,
+-				DoneReason: "load",
++				DoneReason: reason,
+ 			}
+ 			if input.IsStream() {
+ 				c.Response().Header().Set("Content-Type", "application/x-ndjson")
+@@ -47,133 +66,194 @@ func GenerateEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evalu
  
  		applyOllamaOptions(input.Options, cfg)
  
@@ -1744,11 +1766,11 @@ index b098b97..d9f5e87 100644
 +) error {
  	startTime := time.Now()
 -	var result string
--
+ 
 -	cb := func(s string, choices *[]schema.Choice) {
 -		result = s
 -	}
- 
+-
 -	_, tokenUsage, _, err := openaiEndpoint.ComputeChoices(openAIReq, predInput, cfg, cl, appConfig, ml, cb, nil)
 +	execution, err := engine.Execute(openAIReq, cfg, predInput, funcs, useFunctions, nil)
  	if err != nil {
@@ -2551,10 +2573,10 @@ index 0000000..9d0706c
 +}
 diff --git a/core/http/endpoints/ollama/keepalive_test.go b/core/http/endpoints/ollama/keepalive_test.go
 new file mode 100644
-index 0000000..bd488e6
+index 0000000..940142b
 --- /dev/null
 +++ b/core/http/endpoints/ollama/keepalive_test.go
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,91 @@
 +package ollama
 +
 +import (
@@ -2619,6 +2641,31 @@ index 0000000..bd488e6
 +		Expect(keepAliveRetain.requiresUnload()).To(BeFalse())
 +		Expect(keepAliveRetainFor.requiresUnload()).To(BeFalse())
 +		Expect(keepAliveUnspecified.requiresUnload()).To(BeFalse())
++	})
++})
++
++// An empty prompt is Ollama's model lifecycle request. /api/generate returned
++// early on it and never read keep_alive, so `{"prompt":"","keep_alive":0}` --
++// the standard way a client frees VRAM -- did nothing and still answered
++// "load". Production answers "unload".
++var _ = Describe("Ollama empty-prompt lifecycle", func() {
++	It("reads keep_alive zero as an unload request", func() {
++		parsed, err := parseOllamaKeepAlive(0)
++		Expect(err).NotTo(HaveOccurred())
++		Expect(parsed.directive.requiresUnload()).To(BeTrue(),
++			"an empty prompt with keep_alive 0 must unload, not preload")
++	})
++
++	It("treats an absent keep_alive on an empty prompt as a preload", func() {
++		parsed, err := parseOllamaKeepAlive(nil)
++		Expect(err).NotTo(HaveOccurred())
++		Expect(parsed.directive.requiresUnload()).To(BeFalse())
++	})
++
++	It("treats a positive keep_alive on an empty prompt as a preload", func() {
++		parsed, err := parseOllamaKeepAlive("5m")
++		Expect(err).NotTo(HaveOccurred())
++		Expect(parsed.directive.requiresUnload()).To(BeFalse())
 +	})
 +})
 diff --git a/core/http/endpoints/ollama/management.go b/core/http/endpoints/ollama/management.go
