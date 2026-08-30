@@ -127,7 +127,7 @@ index b787b20..4c8cdd8 100644
 +	})
 +})
 diff --git a/core/http/endpoints/ollama/chat.go b/core/http/endpoints/ollama/chat.go
-index bddbabf..84a535e 100644
+index bddbabf..478f2d6 100644
 --- a/core/http/endpoints/ollama/chat.go
 +++ b/core/http/endpoints/ollama/chat.go
 @@ -11,11 +11,16 @@ import (
@@ -148,7 +148,7 @@ index bddbabf..84a535e 100644
  func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator *templates.Evaluator, appConfig *config.ApplicationConfig) echo.HandlerFunc {
  	return func(c echo.Context) error {
  		input, ok := c.Get(middleware.CONTEXT_LOCALS_KEY_LOCALAI_REQUEST).(*schema.OllamaChatRequest)
-@@ -31,123 +36,279 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
+@@ -31,123 +36,294 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
  		// Apply Ollama options to config
  		applyOllamaOptions(input.Options, cfg)
  
@@ -212,15 +212,9 @@ index bddbabf..84a535e 100644
  
 -		return handleOllamaChatNonStream(c, input, cfg, ml, cl, appConfig, predInput, openAIReq)
 +		return handleOllamaChatNonStream(c, input, cfg, engine, predInput, openAIReq, funcs, useFunctions)
- 	}
- }
- 
--func handleOllamaChatNonStream(c echo.Context, input *schema.OllamaChatRequest, cfg *config.ModelConfig, ml *model.ModelLoader, cl *config.ModelConfigLoader, appConfig *config.ApplicationConfig, predInput string, openAIReq *schema.OpenAIRequest) error {
--	startTime := time.Now()
--	var result string
--
--	cb := func(s string, choices *[]schema.Choice) {
--		result = s
++	}
++}
++
 +// ollamaChatError maps an engine error onto the native error contract. An
 +// unsupported modality is the client's mistake and must not be reported as a
 +// server failure, which is how it surfaced before the shared preflight existed.
@@ -230,9 +224,9 @@ index bddbabf..84a535e 100644
  	}
 +	xlog.Error("Ollama chat inference failed", "error", err)
 +	return ollamaError(c, 500, fmt.Sprintf("model inference failed: %v", err))
-+}
+ }
  
--	_, tokenUsage, _, err := openaiEndpoint.ComputeChoices(openAIReq, predInput, cfg, cl, appConfig, ml, cb, nil)
+-func handleOllamaChatNonStream(c echo.Context, input *schema.OllamaChatRequest, cfg *config.ModelConfig, ml *model.ModelLoader, cl *config.ModelConfigLoader, appConfig *config.ApplicationConfig, predInput string, openAIReq *schema.OpenAIRequest) error {
 +func handleOllamaChatNonStream(
 +	c echo.Context,
 +	input *schema.OllamaChatRequest,
@@ -243,20 +237,31 @@ index bddbabf..84a535e 100644
 +	funcs functions.Functions,
 +	useFunctions bool,
 +) error {
-+	startTime := time.Now()
-+
+ 	startTime := time.Now()
+-	var result string
+ 
+-	cb := func(s string, choices *[]schema.Choice) {
+-		result = s
 +	execution, err := engine.Execute(openAIReq, cfg, predInput, funcs, useFunctions, nil)
- 	if err != nil {
--		xlog.Error("Ollama chat inference failed", "error", err)
--		return ollamaError(c, 500, fmt.Sprintf("model inference failed: %v", err))
++	if err != nil {
 +		return ollamaChatError(c, err)
  	}
  
--	totalDuration := time.Since(startTime)
+-	_, tokenUsage, _, err := openaiEndpoint.ComputeChoices(openAIReq, predInput, cfg, cl, appConfig, ml, cb, nil)
+-	if err != nil {
+-		xlog.Error("Ollama chat inference failed", "error", err)
+-		return ollamaError(c, 500, fmt.Sprintf("model inference failed: %v", err))
 +	choice, ok := selectOllamaChoice(execution.Choices)
 +	if !ok {
 +		xlog.Error("Ollama chat produced no usable choice", "model", input.Model)
 +		return ollamaError(c, 500, "model produced no response")
+ 	}
+ 
+-	totalDuration := time.Since(startTime)
++	response, err := buildOllamaChatResponse(input.Model, choice, execution.Usage, time.Since(startTime))
++	if err != nil {
++		xlog.Error("Ollama chat response serialization failed", "error", err)
++		return ollamaError(c, 500, fmt.Sprintf("response serialization failed: %v", err))
 +	}
  
 -	resp := schema.OllamaChatResponse{
@@ -271,12 +276,8 @@ index bddbabf..84a535e 100644
 -		TotalDuration:   totalDuration.Nanoseconds(),
 -		PromptEvalCount: tokenUsage.Prompt,
 -		EvalCount:       tokenUsage.Completion,
-+	response, err := buildOllamaChatResponse(input.Model, choice, execution.Usage, time.Since(startTime))
-+	if err != nil {
-+		xlog.Error("Ollama chat response serialization failed", "error", err)
-+		return ollamaError(c, 500, fmt.Sprintf("response serialization failed: %v", err))
- 	}
- 
+-	}
+-
 -	return c.JSON(200, resp)
 +	return c.JSON(200, response)
  }
@@ -340,27 +341,35 @@ index bddbabf..84a535e 100644
 +			// Nothing has been written yet, so the failure can still be
 +			// reported the way a client actually surfaces it.
 +			return ollamaChatError(c, err)
-+		}
+ 		}
+-		writeNDJSON(c, errChunk)
 +		writeOllamaChatStreamError(c, input.Model, fmt.Sprintf("model inference failed: %v", err))
-+		return nil
-+	}
+ 		return nil
+ 	}
 +	stream.Begin()
-+
+ 
+-	// Send final done message
+-	totalDuration := time.Since(startTime)
+-	finalChunk := schema.OllamaChatResponse{
+-		Model:           input.Model,
+-		CreatedAt:       time.Now().UTC(),
+-		Message:         schema.OllamaMessage{Role: "assistant", Content: ""},
+-		Done:            true,
+-		DoneReason:      "stop",
+-		TotalDuration:   totalDuration.Nanoseconds(),
+-		PromptEvalCount: tokenUsage.Prompt,
+-		EvalCount:       tokenUsage.Completion,
 +	// A cancelled request has no result worth reporting, and writing a done
 +	// chunk would tell the client the turn completed normally.
 +	if openAIReq.Context != nil && openAIReq.Context.Err() != nil {
 +		xlog.Debug("Ollama chat stream cancelled", "model", input.Model)
 +		if openAIReq.Cancel != nil {
 +			openAIReq.Cancel()
- 		}
--		writeNDJSON(c, errChunk)
- 		return nil
++		}
++		return nil
  	}
+-	writeNDJSON(c, finalChunk)
  
--	// Send final done message
--	totalDuration := time.Since(startTime)
--	finalChunk := schema.OllamaChatResponse{
--		Model:           input.Model,
 +	choice, ok := selectOllamaChoice(execution.Choices)
 +	if !ok {
 +		writeOllamaChatStreamError(c, input.Model, "model produced no response")
@@ -391,8 +400,8 @@ index bddbabf..84a535e 100644
 +	}
 +
 +	writeOllamaChatDone(c, input.Model, ollamaDoneReason(choice.FinishReason), execution.Usage, time.Since(startTime))
-+	return nil
-+}
+ 	return nil
+ }
 +
 +// selectOllamaChoice picks the single choice the native wire can carry. The
 +// engine appends a tool choice after any plain choice, and a native response
@@ -426,6 +435,17 @@ index bddbabf..84a535e 100644
 +	}
 +}
 +
++// backendTimingToNanoseconds converts a backend timing into the nanoseconds
++// Ollama reports. The backend measures in milliseconds; a client divides
++// eval_count by eval_duration to show tokens per second, so leaving these at
++// zero makes throughput unmeasurable and any such client shows nothing.
++func backendTimingToNanoseconds(milliseconds float64) int64 {
++	if milliseconds <= 0 {
++		return 0
++	}
++	return int64(milliseconds * float64(time.Millisecond))
++}
++
 +// buildOllamaChatResponse serializes a canonical choice as the single object a
 +// non-streaming /api/chat request returns.
 +func buildOllamaChatResponse(
@@ -440,14 +460,16 @@ index bddbabf..84a535e 100644
 +	}
 +
 +	return schema.OllamaChatResponse{
-+		Model:           modelName,
-+		CreatedAt:       time.Now().UTC(),
-+		Message:         message,
-+		Done:            true,
-+		DoneReason:      ollamaDoneReason(choice.FinishReason),
-+		TotalDuration:   totalDuration.Nanoseconds(),
-+		PromptEvalCount: usage.Prompt,
-+		EvalCount:       usage.Completion,
++		Model:              modelName,
++		CreatedAt:          time.Now().UTC(),
++		Message:            message,
++		Done:               true,
++		DoneReason:         ollamaDoneReason(choice.FinishReason),
++		TotalDuration:      totalDuration.Nanoseconds(),
++		PromptEvalCount:    usage.Prompt,
++		PromptEvalDuration: backendTimingToNanoseconds(usage.TimingPromptProcessing),
++		EvalCount:          usage.Completion,
++		EvalDuration:       backendTimingToNanoseconds(usage.TimingTokenGeneration),
 +	}, nil
 +}
 +
@@ -481,23 +503,19 @@ index bddbabf..84a535e 100644
 +	totalDuration time.Duration,
 +) bool {
 +	return writeNDJSON(c, schema.OllamaChatResponse{
-+		Model:           modelName,
- 		CreatedAt:       time.Now().UTC(),
- 		Message:         schema.OllamaMessage{Role: "assistant", Content: ""},
- 		Done:            true,
--		DoneReason:      "stop",
-+		DoneReason:      doneReason,
- 		TotalDuration:   totalDuration.Nanoseconds(),
--		PromptEvalCount: tokenUsage.Prompt,
--		EvalCount:       tokenUsage.Completion,
--	}
--	writeNDJSON(c, finalChunk)
-+		PromptEvalCount: usage.Prompt,
-+		EvalCount:       usage.Completion,
++		Model:              modelName,
++		CreatedAt:          time.Now().UTC(),
++		Message:            schema.OllamaMessage{Role: "assistant", Content: ""},
++		Done:               true,
++		DoneReason:         doneReason,
++		TotalDuration:      totalDuration.Nanoseconds(),
++		PromptEvalCount:    usage.Prompt,
++		PromptEvalDuration: backendTimingToNanoseconds(usage.TimingPromptProcessing),
++		EvalCount:          usage.Completion,
++		EvalDuration:       backendTimingToNanoseconds(usage.TimingTokenGeneration),
 +	})
 +}
- 
--	return nil
++
 +// writeOllamaChatStreamError emits a terminal chunk that reports the failure
 +// instead of a successful stop.
 +func writeOllamaChatStreamError(c echo.Context, modelName string, message string) bool {
@@ -508,7 +526,7 @@ index bddbabf..84a535e 100644
 +		DoneReason: "error",
 +		Error:      message,
 +	})
- }
++}
 diff --git a/core/http/endpoints/ollama/chat_translate.go b/core/http/endpoints/ollama/chat_translate.go
 new file mode 100644
 index 0000000..9e5e4b5
@@ -1170,10 +1188,10 @@ index 0000000..5b2489e
 +})
 diff --git a/core/http/endpoints/ollama/chat_wire_test.go b/core/http/endpoints/ollama/chat_wire_test.go
 new file mode 100644
-index 0000000..948b4a1
+index 0000000..d3821ed
 --- /dev/null
 +++ b/core/http/endpoints/ollama/chat_wire_test.go
-@@ -0,0 +1,321 @@
+@@ -0,0 +1,358 @@
 +package ollama
 +
 +import (
@@ -1495,6 +1513,43 @@ index 0000000..948b4a1
 +		Expect(decoded).To(HaveKeyWithValue("done", false))
 +	})
 +})
++
++// A client divides eval_count by eval_duration to display tokens per second.
++// Both duration fields were left at zero, so throughput was unmeasurable: a
++// comparison against the production server reported 0 tok/s from this service
++// while the same model measured 180 tok/s on the other.
++var _ = Describe("Ollama reported timings", func() {
++	It("converts backend milliseconds into the nanoseconds Ollama reports", func() {
++		Expect(backendTimingToNanoseconds(1000)).To(Equal(int64(time.Second)))
++		Expect(backendTimingToNanoseconds(1.5)).To(Equal(int64(1_500_000)))
++	})
++
++	It("reports zero for an absent timing rather than a bogus duration", func() {
++		Expect(backendTimingToNanoseconds(0)).To(BeZero())
++		Expect(backendTimingToNanoseconds(-5)).To(BeZero())
++	})
++
++	It("carries both durations onto the chat response", func() {
++		content := "hi"
++		stop := "stop"
++		response, err := buildOllamaChatResponse(
++			"qwen3.6:27b",
++			schema.Choice{FinishReason: &stop, Message: &schema.Message{Role: "assistant", Content: &content}},
++			backend.TokenUsage{
++				Prompt: 10, Completion: 200,
++				TimingPromptProcessing: 250, TimingTokenGeneration: 1100,
++			},
++			time.Second,
++		)
++		Expect(err).NotTo(HaveOccurred())
++		Expect(response.PromptEvalDuration).To(Equal(int64(250_000_000)))
++		Expect(response.EvalDuration).To(Equal(int64(1_100_000_000)))
++
++		// This is the number a client actually renders.
++		tokensPerSecond := float64(response.EvalCount) / (float64(response.EvalDuration) / 1e9)
++		Expect(tokensPerSecond).To(BeNumerically("~", 181.8, 0.1))
++	})
++})
 diff --git a/core/http/endpoints/ollama/embed.go b/core/http/endpoints/ollama/embed.go
 index 2d7428b..2358999 100644
 --- a/core/http/endpoints/ollama/embed.go
@@ -1617,7 +1672,7 @@ index 2d7428b..2358999 100644
 +	return allEmbeddings, promptEvalCount, nil
 +}
 diff --git a/core/http/endpoints/ollama/generate.go b/core/http/endpoints/ollama/generate.go
-index b098b97..1b4ff06 100644
+index b098b97..a2cf521 100644
 --- a/core/http/endpoints/ollama/generate.go
 +++ b/core/http/endpoints/ollama/generate.go
 @@ -11,11 +11,15 @@ import (
@@ -1669,7 +1724,7 @@ index b098b97..1b4ff06 100644
  			}
  			if input.IsStream() {
  				c.Response().Header().Set("Content-Type", "application/x-ndjson")
-@@ -47,133 +66,194 @@ func GenerateEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evalu
+@@ -47,133 +66,198 @@ func GenerateEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evalu
  
  		applyOllamaOptions(input.Options, cfg)
  
@@ -1769,23 +1824,23 @@ index b098b97..1b4ff06 100644
  
 -	cb := func(s string, choices *[]schema.Choice) {
 -		result = s
--	}
--
--	_, tokenUsage, _, err := openaiEndpoint.ComputeChoices(openAIReq, predInput, cfg, cl, appConfig, ml, cb, nil)
 +	execution, err := engine.Execute(openAIReq, cfg, predInput, funcs, useFunctions, nil)
- 	if err != nil {
--		xlog.Error("Ollama generate inference failed", "error", err)
--		return ollamaError(c, 500, fmt.Sprintf("model inference failed: %v", err))
++	if err != nil {
 +		return ollamaChatError(c, err)
  	}
  
--	totalDuration := time.Since(startTime)
+-	_, tokenUsage, _, err := openaiEndpoint.ComputeChoices(openAIReq, predInput, cfg, cl, appConfig, ml, cb, nil)
+-	if err != nil {
+-		xlog.Error("Ollama generate inference failed", "error", err)
+-		return ollamaError(c, 500, fmt.Sprintf("model inference failed: %v", err))
 +	choice, ok := selectOllamaChoice(execution.Choices)
 +	if !ok {
 +		xlog.Error("Ollama generate produced no usable choice", "model", input.Model)
 +		return ollamaError(c, 500, "model produced no response")
-+	}
+ 	}
  
+-	totalDuration := time.Since(startTime)
+-
 -	resp := schema.OllamaGenerateResponse{
 -		Model:           input.Model,
 -		CreatedAt:       time.Now().UTC(),
@@ -1850,34 +1905,42 @@ index b098b97..1b4ff06 100644
 -			DoneReason: "error",
 +		if !stream.Started() {
 +			return ollamaChatError(c, err)
-+		}
+ 		}
+-		writeNDJSON(c, errChunk)
 +		writeOllamaGenerateStreamError(c, input.Model, fmt.Sprintf("model inference failed: %v", err))
-+		return nil
-+	}
+ 		return nil
+ 	}
 +	stream.Begin()
-+
+ 
+-	totalDuration := time.Since(startTime)
+-	finalChunk := schema.OllamaGenerateResponse{
+-		Model:           input.Model,
+-		CreatedAt:       time.Now().UTC(),
+-		Response:        "",
+-		Done:            true,
+-		DoneReason:      "stop",
+-		TotalDuration:   totalDuration.Nanoseconds(),
+-		PromptEvalCount: tokenUsage.Prompt,
+-		EvalCount:       tokenUsage.Completion,
 +	// A cancelled request has no result worth reporting, and a done chunk
 +	// would tell the client the turn completed normally.
 +	if openAIReq.Context != nil && openAIReq.Context.Err() != nil {
 +		xlog.Debug("Ollama generate stream cancelled", "model", input.Model)
 +		if openAIReq.Cancel != nil {
 +			openAIReq.Cancel()
- 		}
--		writeNDJSON(c, errChunk)
- 		return nil
- 	}
- 
--	totalDuration := time.Since(startTime)
--	finalChunk := schema.OllamaGenerateResponse{
--		Model:           input.Model,
++		}
++		return nil
++	}
++
 +	doneReason := "stop"
 +	if choice, ok := selectOllamaChoice(execution.Choices); ok {
 +		doneReason = ollamaDoneReason(choice.FinishReason)
-+	}
-+
+ 	}
+-	writeNDJSON(c, finalChunk)
+ 
 +	writeOllamaGenerateDone(c, input.Model, doneReason, execution.Usage, time.Since(startTime))
-+	return nil
-+}
+ 	return nil
+ }
 +
 +// buildOllamaGenerateResponse serializes a canonical choice as the single
 +// object a non-streaming /api/generate request returns.
@@ -1893,15 +1956,17 @@ index b098b97..1b4ff06 100644
 +	}
 +
 +	return schema.OllamaGenerateResponse{
-+		Model:           modelName,
-+		CreatedAt:       time.Now().UTC(),
-+		Response:        message.Content,
-+		Thinking:        message.Thinking,
-+		Done:            true,
-+		DoneReason:      ollamaDoneReason(choice.FinishReason),
-+		TotalDuration:   totalDuration.Nanoseconds(),
-+		PromptEvalCount: usage.Prompt,
-+		EvalCount:       usage.Completion,
++		Model:              modelName,
++		CreatedAt:          time.Now().UTC(),
++		Response:           message.Content,
++		Thinking:           message.Thinking,
++		Done:               true,
++		DoneReason:         ollamaDoneReason(choice.FinishReason),
++		TotalDuration:      totalDuration.Nanoseconds(),
++		PromptEvalCount:    usage.Prompt,
++		PromptEvalDuration: backendTimingToNanoseconds(usage.TimingPromptProcessing),
++		EvalCount:          usage.Completion,
++		EvalDuration:       backendTimingToNanoseconds(usage.TimingTokenGeneration),
 +	}, nil
 +}
 +
@@ -1924,23 +1989,19 @@ index b098b97..1b4ff06 100644
 +	totalDuration time.Duration,
 +) bool {
 +	return writeNDJSON(c, schema.OllamaGenerateResponse{
-+		Model:           modelName,
- 		CreatedAt:       time.Now().UTC(),
- 		Response:        "",
- 		Done:            true,
--		DoneReason:      "stop",
-+		DoneReason:      doneReason,
- 		TotalDuration:   totalDuration.Nanoseconds(),
--		PromptEvalCount: tokenUsage.Prompt,
--		EvalCount:       tokenUsage.Completion,
--	}
--	writeNDJSON(c, finalChunk)
-+		PromptEvalCount: usage.Prompt,
-+		EvalCount:       usage.Completion,
++		Model:              modelName,
++		CreatedAt:          time.Now().UTC(),
++		Response:           "",
++		Done:               true,
++		DoneReason:         doneReason,
++		TotalDuration:      totalDuration.Nanoseconds(),
++		PromptEvalCount:    usage.Prompt,
++		PromptEvalDuration: backendTimingToNanoseconds(usage.TimingPromptProcessing),
++		EvalCount:          usage.Completion,
++		EvalDuration:       backendTimingToNanoseconds(usage.TimingTokenGeneration),
 +	})
 +}
- 
--	return nil
++
 +// writeOllamaGenerateStreamError emits a terminal chunk that reports the
 +// failure instead of a successful stop.
 +func writeOllamaGenerateStreamError(c echo.Context, modelName string, message string) bool {
@@ -1951,7 +2012,7 @@ index b098b97..1b4ff06 100644
 +		DoneReason: "error",
 +		Error:      message,
 +	})
- }
++}
 diff --git a/core/http/endpoints/ollama/generate_translate.go b/core/http/endpoints/ollama/generate_translate.go
 new file mode 100644
 index 0000000..bd4fc9c
