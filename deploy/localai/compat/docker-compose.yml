@@ -6,10 +6,19 @@ services:
     runtime: nvidia
     gpus: all
     ports:
-      - "${LOCALAI_COMPAT_BIND:-127.0.0.1}:11435:8080"
+      # Port is a knob so a cutover is a value change rather than an edit.
+      - "${LOCALAI_COMPAT_BIND:-127.0.0.1}:${LOCALAI_COMPAT_PORT:-11435}:8080"
     volumes:
       - /opt/localai/compat-models:/models:${LOCALAI_MODELS_MOUNT_MODE:-ro}
-      - /opt/localai/backends:/backends:ro
+      # Ollama's content-addressed blob store, read-only. Serving the same
+      # weights the production instance serves avoids a second copy of ~100 GB
+      # and guarantees byte-identical models rather than a re-download that
+      # might differ. Read-only so this service can never disturb that store.
+      - ${LOCALAI_OLLAMA_BLOBS:-/opt/localai/compat-models}:/ollama-blobs:ro
+      # The backend build is a knob so a newer one can be qualified beside the
+      # pinned default without disturbing it. The default is the pinned build
+      # every result in docs/ was measured against.
+      - ${LOCALAI_BACKENDS_PATH:-/opt/localai/backends}:/backends:ro
       - /opt/localai/compat-data:/data
       - /opt/localai/compat-configuration:/configuration
     environment:
@@ -22,13 +31,13 @@ services:
       # a small one for session titles. With a single active backend the second
       # evicts the first, and the two requests cancel each other's loads in a
       # loop. Ollama keeps both resident when VRAM allows.
-      LOCALAI_MAX_ACTIVE_BACKENDS: "${LOCALAI_MAX_ACTIVE_BACKENDS:-1}"
+      LOCALAI_MAX_ACTIVE_BACKENDS: "${LOCALAI_MAX_ACTIVE_BACKENDS:-2}"
       # Clients issue concurrent requests for a single turn: Open WebUI sends
       # the completion and its title generation at once. A gate of 1 rejects
       # the second with a 500, where Ollama would queue it. The backend is
       # tuned with parallel slots of its own, so the gate should not be the
       # narrower of the two.
-      LOCALAI_MAX_CONCURRENT_BACKEND_REQUESTS: "${LOCALAI_MAX_CONCURRENT_BACKEND_REQUESTS:-1}"
+      LOCALAI_MAX_CONCURRENT_BACKEND_REQUESTS: "${LOCALAI_MAX_CONCURRENT_BACKEND_REQUESTS:-4}"
       LOCALAI_THREADS: "12"
       LOCALAI_WATCHDOG_IDLE: "true"
       LOCALAI_WATCHDOG_IDLE_TIMEOUT: "3m"
@@ -50,4 +59,6 @@ services:
       timeout: 5s
       retries: 30
       start_period: 60s
-    restart: "no"
+    # Staging defaults to "no" so a qualification run cannot resurrect itself.
+    # A production deployment sets unless-stopped so it survives a reboot.
+    restart: "${LOCALAI_RESTART_POLICY:-no}"
