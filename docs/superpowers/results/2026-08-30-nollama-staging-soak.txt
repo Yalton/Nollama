@@ -1,0 +1,20 @@
+Staging soak summary
+
+run_id=20260830-staging-soak
+endpoint=http://127.0.0.1:11435
+duration_seconds=7200
+cadence_seconds=300
+cycles=23
+models=qwen3.6:27b(12),gpt-oss:20b(11)
+checks_per_cycle=container_health,staging_version,tags,ps_pre,production_version,native_chat,openai_chat,embedding,unload_chat,ps_post
+fatal_scan_command=docker logs --since START_EPOCH localai-compat | grep -Eic 'panic|segmentation fault|out of memory|fatal'
+fatal_log_lines=0
+final_checks=PASS
+production_generation=NOT_SENT
+capture_sha256=c617aa90d768362681d7040479cef7eaebffd4fc3ce3a9f9f8ec0f1060863014
+
+The tab-separated capture records the scheduled offset for each 5-minute
+cycle, every per-cycle check result, request timings, GPU samples, and the
+explicit production-generation sentinel. The corrected run ended with:
+
+SOAK PASS cycles=23 duration_s=7200 fatal_log_lines=0

@@ -1,0 +1,66 @@
+{
+  "run_id": "20260830T220816Z",
+  "endpoint": "http://127.0.0.1:11435",
+  "backend_path": "/opt/localai/backends-test",
+  "localai_version": "0.32.12",
+  "final_feature_gates_sha256": "e3069e77642bdba551da85a94331afe71bb570f400cda31bed83ee3f9a2b88ec",
+  "ledger": {
+    "rows": 174,
+    "pass": 152,
+    "blocked": 22,
+    "outside_envelope": 0,
+    "known_blocker": "gpt-oss:20b grammar paths"
+  },
+  "gate_counts": {
+    "context": {"pass": 12, "blocked": 0},
+    "discovery": {"pass": 9, "blocked": 0},
+    "embeddings": {"pass": 9, "blocked": 0},
+    "errors": {"pass": 3, "blocked": 0},
+    "framing": {"pass": 4, "blocked": 0},
+    "generate": {"pass": 13, "blocked": 2},
+    "management": {"pass": 7, "blocked": 0},
+    "metadata": {"pass": 5, "blocked": 0},
+    "show": {"pass": 6, "blocked": 0},
+    "structured_json": {"pass": 10, "blocked": 10},
+    "structured_schema": {"pass": 10, "blocked": 10},
+    "survival": {"pass": 3, "blocked": 0},
+    "tools": {"pass": 52, "blocked": 0},
+    "vision": {"pass": 6, "blocked": 0},
+    "vision_negative": {"pass": 3, "blocked": 0}
+  },
+  "raw_remote_artifacts": {
+    "tsv_path": "/home/yalt/nollama-gate/context-qualification-20260830-r3/compat-feature-gates-20260830T220816Z.tsv",
+    "tsv_sha256": "8cb77aa4bf09640c8c6a2a3522cd18f3cf42205fea065f3528de83f46516adc3",
+    "json_path": "/home/yalt/nollama-gate/context-qualification-20260830-r3/compat-feature-gates-20260830T220816Z.json",
+    "json_sha256": "0ed64e86f1a9bcb9feb82fa540a69f16f089585b279c14c53a8ba95372a45668",
+    "tsv_lines_including_header": 175
+  },
+  "packaged_ledger": {
+    "path": "2026-08-30-nollama-full-ledger-redacted.tsv",
+    "sha256": "8cb77aa4bf09640c8c6a2a3522cd18f3cf42205fea065f3528de83f46516adc3",
+    "lines_including_header": 175,
+    "schema": "gate,model,route,attempt,status,latency_ms,response_keys,vector_dimensions,token_count,effective_context,error_class"
+  },
+  "targeted_context": {
+    "rows": 12,
+    "pass": 12,
+    "blocked": 0,
+    "alias_config_capture": "2026-08-30-nollama-context-config.tsv",
+    "capture": "2026-08-30-nollama-context-targeted.txt"
+  },
+  "soak": {
+    "duration_seconds": 7200,
+    "cycles": 23,
+    "pass": true,
+    "fatal_log_lines": 0,
+    "capture": "2026-08-30-nollama-staging-soak.tsv",
+    "summary": "2026-08-30-nollama-staging-soak.txt",
+    "capture_sha256": "c617aa90d768362681d7040479cef7eaebffd4fc3ce3a9f9f8ec0f1060863014"
+  },
+  "production": {
+    "port": 11434,
+    "version_before_and_after": "0.32.12",
+    "generation_used": false,
+    "safety_capture": "2026-08-30-nollama-production-safety.txt"
+  }
+}

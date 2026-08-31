@@ -1,0 +1,20 @@
+Captured output from the final targeted `gate_contexts()` run against staging
+using feature-gates.sh sha256
+e3069e77642bdba551da85a94331afe71bb570f400cda31bed83ee3f9a2b88ec. The run
+includes alias preflight, ceiling threshold, exact recall, and truthful
+preflight attribution. Bodies and generated text are redacted; this is the
+status/shape capture.
+
+PASS context model=qwen3.6:27b-8k route=/api/chat attempt=8k_execution
+PASS context model=qwen3.6:27b-8k route=/api/chat attempt=8k_effective_context
+PASS context model=qwen3.6:27b-10k route=/api/chat attempt=10k_execution
+PASS context model=qwen3.6:27b-10k route=/api/chat attempt=10k_effective_context
+PASS context model=qwen3.6:27b-32k route=/api/chat attempt=32k_execution
+PASS context model=qwen3.6:27b-32k route=/api/chat attempt=32k_effective_context
+PASS context model=gpt-oss:20b-8k route=/api/chat attempt=8k_execution
+PASS context model=gpt-oss:20b-8k route=/api/chat attempt=8k_effective_context
+PASS context model=gpt-oss:20b-10k route=/api/chat attempt=10k_execution
+PASS context model=gpt-oss:20b-10k route=/api/chat attempt=10k_effective_context
+PASS context model=gpt-oss:20b-32k route=/api/chat attempt=32k_execution
+PASS context model=gpt-oss:20b-32k route=/api/chat attempt=32k_effective_context
+targeted context gate: 12/12 PASS

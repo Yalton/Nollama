@@ -1,0 +1,20 @@
+Final remote-state capture after the staging soak:
+
+container=running|healthy
+staging={"version":"0.32.12"}
+production={"version":"0.32.12"}
+staging_ps={"models":[]}
+gpu=1, 24209, 0
+soak_duration_s=7200
+soak_cycles=23
+soak_fatal_log_lines=0
+soak_final_checks=PASS
+production_generation=NOT_SENT
+
+Fatal-log scan used the corrected staging container log query for the soak
+window and matched zero lines for panic, segmentation fault, out of memory,
+or fatal.
+
+The full ledger was retained on the staging host at:
+  /home/yalt/nollama-gate/context-qualification-20260830-r3/compat-feature-gates-20260830T220816Z.tsv
+  /home/yalt/nollama-gate/context-qualification-20260830-r3/compat-feature-gates-20260830T220816Z.json

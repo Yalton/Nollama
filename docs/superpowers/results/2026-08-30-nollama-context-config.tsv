@@ -1,0 +1,7 @@
+alias	show_route	model_info.general.context_length	status
+qwen3.6:27b-8k	/api/show	8192	PASS
+qwen3.6:27b-10k	/api/show	10240	PASS
+qwen3.6:27b-32k	/api/show	32768	PASS
+gpt-oss:20b-8k	/api/show	8192	PASS
+gpt-oss:20b-10k	/api/show	10240	PASS
+gpt-oss:20b-32k	/api/show	32768	PASS

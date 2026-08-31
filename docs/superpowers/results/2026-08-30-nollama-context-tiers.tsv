@@ -1,0 +1,13 @@
+gate	model	route	attempt	status	latency_ms	response_keys	vector_dimensions	token_count	effective_context	error_class
+context	qwen3.6:27b-8k	/api/chat	8k_execution	PASS	4786	created_at,done,done_reason,eval_count,eval_duration,message,model,prompt_eval_count,prompt_eval_duration,total_duration	-	7838	>=7851	-
+context	qwen3.6:27b-8k	/api/chat	8k_effective_context	PASS	4786	created_at,done,done_reason,eval_count,eval_duration,message,model,prompt_eval_count,prompt_eval_duration,total_duration	-	7838	>=7851	-
+context	qwen3.6:27b-10k	/api/chat	10k_execution	PASS	5604	created_at,done,done_reason,eval_count,eval_duration,message,model,prompt_eval_count,prompt_eval_duration,total_duration	-	9801	>=9814	-
+context	qwen3.6:27b-10k	/api/chat	10k_effective_context	PASS	5604	created_at,done,done_reason,eval_count,eval_duration,message,model,prompt_eval_count,prompt_eval_duration,total_duration	-	9801	>=9814	-
+context	qwen3.6:27b-32k	/api/chat	32k_execution	PASS	14139	created_at,done,done_reason,eval_count,eval_duration,message,model,prompt_eval_count,prompt_eval_duration,total_duration	-	31428	>=31441	-
+context	qwen3.6:27b-32k	/api/chat	32k_effective_context	PASS	14139	created_at,done,done_reason,eval_count,eval_duration,message,model,prompt_eval_count,prompt_eval_duration,total_duration	-	31428	>=31441	-
+context	gpt-oss:20b-8k	/api/chat	8k_execution	PASS	2233	created_at,done,done_reason,eval_count,eval_duration,message,model,prompt_eval_count,prompt_eval_duration,total_duration	-	7842	>=7909	-
+context	gpt-oss:20b-8k	/api/chat	8k_effective_context	PASS	2233	created_at,done,done_reason,eval_count,eval_duration,message,model,prompt_eval_count,prompt_eval_duration,total_duration	-	7842	>=7909	-
+context	gpt-oss:20b-10k	/api/chat	10k_execution	PASS	2247	created_at,done,done_reason,eval_count,eval_duration,message,model,prompt_eval_count,prompt_eval_duration,total_duration	-	9808	>=9875	-
+context	gpt-oss:20b-10k	/api/chat	10k_effective_context	PASS	2247	created_at,done,done_reason,eval_count,eval_duration,message,model,prompt_eval_count,prompt_eval_duration,total_duration	-	9808	>=9875	-
+context	gpt-oss:20b-32k	/api/chat	32k_execution	PASS	4178	created_at,done,done_reason,eval_count,eval_duration,message,model,prompt_eval_count,prompt_eval_duration,total_duration	-	31434	>=31501	-
+context	gpt-oss:20b-32k	/api/chat	32k_effective_context	PASS	4178	created_at,done,done_reason,eval_count,eval_duration,message,model,prompt_eval_count,prompt_eval_duration,total_duration	-	31434	>=31501	-

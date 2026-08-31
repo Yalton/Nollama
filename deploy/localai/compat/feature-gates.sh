@@ -520,16 +520,252 @@ write_filler() {
   for ((index = 0; index < tail; index++)); do printf ' filler' >> "$output"; done
 }
 
+context_tier_matrix() {
+  printf '%s\n' \
+    'qwen3.6:27b-8k|8k|8192' \
+    'qwen3.6:27b-10k|10k|10240' \
+    'qwen3.6:27b-32k|32k|32768' \
+    'gpt-oss:20b-8k|8k|8192' \
+    'gpt-oss:20b-10k|10k|10240' \
+    'gpt-oss:20b-32k|32k|32768'
+}
+
+write_context_prompt() {
+  local output=$1 word_count=$2 marker_a=$3 marker_b=$4 marker_c=$5
+  write_filler "$output" "$word_count" "$marker_a" "$marker_b" "$marker_c"
+  printf ' Reply with only the three sentinels, separated by spaces.' >> "$output"
+}
+
+write_context_tokenize_payload() {
+  local model=$1 content_file=$2 output=$3
+  jq -n --arg model "$model" --rawfile content "$content_file" \
+    '{model:$model,content:$content}' > "$output"
+}
+
+context_tokenize() {
+  local model=$1 content_file=$2 payload=$3 response=$4
+  write_context_tokenize_payload "$model" "$content_file" "$payload"
+  request_expect_2xx POST /v1/tokenize "$payload" "$response"
+}
+
+context_token_count() {
+  local body=$1
+  jq -e '
+    (.tokens | type == "array" and length > 0 and all(.[]; type == "number"))
+  ' "$body" >/dev/null || return 1
+  jq -r '.tokens | length' "$body"
+}
+
+assert_context_alias_config() {
+  local body=$1 tier=$2
+  jq -e --argjson tier "$tier" '.model_info["general.context_length"] == $tier' "$body" >/dev/null
+}
+
+context_prompt_size_ok() {
+  local token_count=$1 tier=$2 minimum
+  [[ $token_count =~ ^[0-9]+$ && $tier =~ ^[0-9]+$ ]] || return 1
+  minimum=$(( (tier * 95 + 99) / 100 ))
+  (( token_count < tier && token_count >= minimum ))
+}
+
+context_marker_positions_ok() {
+  local total=$1 marker_a=$2 marker_b=$3 marker_c=$4
+  awk -v total="$total" -v marker_a="$marker_a" -v marker_b="$marker_b" -v marker_c="$marker_c" '
+    BEGIN {
+      exit !(total > 0 &&
+        marker_a * 100 / total >= 3 && marker_a * 100 / total <= 7 &&
+        marker_b * 100 / total >= 48 && marker_b * 100 / total <= 52 &&
+        marker_c * 100 / total >= 93 && marker_c * 100 / total <= 97)
+    }
+  '
+}
+
+context_prefix_before_marker() {
+  local prompt_file=$1 marker=$2 output=$3 prompt prefix
+  prompt=$(<"$prompt_file")
+  [[ $prompt == *"$marker"* ]] || { : > "$output"; return 1; }
+  prefix=${prompt%%"$marker"*}
+  printf '%s' "$prefix" > "$output"
+}
+
+write_context_chat_payload() {
+  local model=$1 tier=$2 prompt_file=$3 output=$4
+  # gpt-oss emits hidden reasoning even with think:false; leave enough
+  # generation budget for the visible sentinel response near the tier edge.
+  jq -n --arg model "$model" --argjson tier "$tier" --rawfile prompt "$prompt_file" '
+    {model:$model,stream:false,think:false,keep_alive:0,
+     options:{num_ctx:$tier,num_predict:512,temperature:0},
+     messages:[{role:"user",content:$prompt}]}
+  ' > "$output"
+}
+
+context_eval_count() {
+  local body=$1
+  jq -r '
+    if ((.prompt_eval_count | type) == "number" and
+        (.prompt_eval_count == (.prompt_eval_count | floor)))
+    then .prompt_eval_count
+    else empty
+    end
+  ' "$body"
+}
+
+assert_context_response() {
+  local body=$1 marker_a=$2 marker_b=$3 marker_c=$4 raw_count=$5 tier=$6
+  jq -e --arg marker_a "$marker_a" --arg marker_b "$marker_b" --arg marker_c "$marker_c" \
+    --argjson raw_count "$raw_count" --argjson tier "$tier" '
+    def normalized_content:
+      gsub("[[:space:]]+"; " ") | sub("^ "; "") | sub(" $"; "");
+    .message.content as $content |
+    .prompt_eval_count as $eval |
+    (.done == true and .done_reason == "stop") and
+    (($content | type) == "string") and
+    (if ($content | type) == "string" then
+       (($content | normalized_content) == ($marker_a + " " + $marker_b + " " + $marker_c))
+     else false end) and
+    (($eval | type) == "number") and
+    (if ($eval | type) == "number" then
+       (($eval | floor) == $eval and $eval >= $raw_count and $eval < $tier)
+     else false end)
+  ' "$body" >/dev/null
+}
+
+context_failure_status() {
+  local tier=$1 error=$2
+  if [[ $tier == 32768 && $error == resource_exhausted ]]; then
+    printf '%s' OUTSIDE-ENVELOPE
+  else
+    printf '%s' BLOCKED
+  fi
+}
+
+record_context_rows() {
+  local model=$1 tier_name=$2 status=$3 body=$4 token_count=$5 effective_context=$6 error=$7
+  local request_ran=${8:-0} latency_ms=$HTTP_LATENCY_MS response_keys
+  if (( request_ran != 1 )); then
+    latency_ms=0
+  fi
+  response_keys=$(body_keys "$body")
+  record_result context "$model" /api/chat "${tier_name}_execution" \
+    "$status" "$latency_ms" "$response_keys" - "$token_count" "$effective_context" "$error"
+  record_result context "$model" /api/chat "${tier_name}_effective_context" \
+    "$status" "$latency_ms" "$response_keys" - "$token_count" "$effective_context" "$error"
+}
+
+record_context_preflight_rows() {
+  local model=$1 tier_name=$2 status=$3 body=$4 error=$5 response_keys
+  response_keys=$(body_keys "$body")
+  record_result context "$model" /api/show "${tier_name}_alias_config" \
+    "$status" "$HTTP_LATENCY_MS" "$response_keys" - - - "$error"
+  record_result context "$model" /api/show "${tier_name}_effective_context" \
+    "$status" "$HTTP_LATENCY_MS" "$response_keys" - - - "$error"
+}
+
+gate_context_tier() {
+  local model=$1 tier_name=$2 tier=$3
+  local prompt="$tmp_root/context-${model//[:.]/_}-${tier_name}.txt"
+  local show_payload="$tmp_root/context-${model//[:.]/_}-${tier_name}-show.json"
+  local show_response="$tmp_root/context-${model//[:.]/_}-${tier_name}-show-response.json"
+  local tokenize_payload="$tmp_root/context-${model//[:.]/_}-${tier_name}-tokenize.json"
+  local tokenize_response="$tmp_root/context-${model//[:.]/_}-${tier_name}-tokenize-response.json"
+  local payload="$tmp_root/context-${model//[:.]/_}-${tier_name}.json"
+  local response="$tmp_root/context-${model//[:.]/_}-${tier_name}-response.json"
+  local prefix_a="$tmp_root/context-${model//[:.]/_}-${tier_name}-prefix-a.txt"
+  local prefix_b="$tmp_root/context-${model//[:.]/_}-${tier_name}-prefix-b.txt"
+  local prefix_c="$tmp_root/context-${model//[:.]/_}-${tier_name}-prefix-c.txt"
+  local prefix_payload="$tmp_root/context-${model//[:.]/_}-${tier_name}-prefix.json"
+  local prefix_response="$tmp_root/context-${model//[:.]/_}-${tier_name}-prefix-response.json"
+  local safe_model=${model//[:.]/_}
+  local marker_a="NLA_${safe_model}_${tier}_A"
+  local marker_b="NLA_${safe_model}_${tier}_B"
+  local marker_c="NLA_${safe_model}_${tier}_C"
+  local word_count=$((tier * 70 / 100)) target_count=$((tier * 96 / 100))
+  local final_count='' eval_count='' prefix_a_count='' prefix_b_count='' prefix_c_count=''
+  local sizing_ok=0 positions_ok=0 response_ok=0 chat_request_ran=0 failure_error=tokenization_unverified
+  local iteration old_word_count
+
+  jq -n --arg name "$model" '{name:$name}' > "$show_payload"
+  if request_expect_2xx POST /api/show "$show_payload" "$show_response" \
+    && assert_context_alias_config "$show_response" "$tier"; then
+    :
+  else
+    record_context_preflight_rows "$model" "$tier_name" BLOCKED "$show_response" context_alias_unverified
+    return 0
+  fi
+
+  for iteration in 1 2 3 4 5 6 7 8; do
+    write_context_prompt "$prompt" "$word_count" "$marker_a" "$marker_b" "$marker_c"
+    if context_tokenize "$model" "$prompt" "$tokenize_payload" "$tokenize_response" \
+      && final_count=$(context_token_count "$tokenize_response"); then
+      if context_prompt_size_ok "$final_count" "$tier"; then
+        sizing_ok=1
+        break
+      fi
+      failure_error=context_window_not_measured
+      old_word_count=$word_count
+      word_count=$((word_count * target_count / final_count))
+      (( word_count < 1 )) && word_count=1
+      if (( word_count == old_word_count )); then
+        if (( final_count < target_count )); then
+          word_count=$((word_count + 1))
+        elif (( word_count > 1 )); then
+          word_count=$((word_count - 1))
+        fi
+      fi
+    else
+      final_count=''
+      break
+    fi
+  done
+
+  if (( sizing_ok == 1 )); then
+    if context_prefix_before_marker "$prompt" "$marker_a" "$prefix_a" \
+      && context_tokenize "$model" "$prefix_a" "$prefix_payload" "$prefix_response" \
+      && prefix_a_count=$(context_token_count "$prefix_response") \
+      && context_prefix_before_marker "$prompt" "$marker_b" "$prefix_b" \
+      && context_tokenize "$model" "$prefix_b" "$prefix_payload" "$prefix_response" \
+      && prefix_b_count=$(context_token_count "$prefix_response") \
+      && context_prefix_before_marker "$prompt" "$marker_c" "$prefix_c" \
+      && context_tokenize "$model" "$prefix_c" "$prefix_payload" "$prefix_response" \
+      && prefix_c_count=$(context_token_count "$prefix_response") \
+      && context_marker_positions_ok "$final_count" "$prefix_a_count" "$prefix_b_count" "$prefix_c_count"; then
+      positions_ok=1
+    else
+      failure_error=context_position_unverified
+    fi
+  fi
+
+  if (( sizing_ok == 1 && positions_ok == 1 )); then
+    write_context_chat_payload "$model" "$tier" "$prompt" "$payload"
+    chat_request_ran=1
+    if request_expect_2xx POST /api/chat "$payload" "$response" \
+      && assert_context_response "$response" "$marker_a" "$marker_b" "$marker_c" "$final_count" "$tier"; then
+      response_ok=1
+      eval_count=$(context_eval_count "$response")
+    else
+      failure_error=$(error_class "$response")
+    fi
+  fi
+
+  local status effective_context
+  if (( sizing_ok == 1 && positions_ok == 1 && response_ok == 1 )); then
+    status=PASS
+    failure_error=-
+  else
+    status=$(context_failure_status "$tier" "$failure_error")
+  fi
+  effective_context=-
+  if [[ $eval_count =~ ^[0-9]+$ ]]; then
+    effective_context=">=$eval_count"
+  fi
+  record_context_rows "$model" "$tier_name" "$status" "$response" \
+    "${final_count:--}" "$effective_context" "$failure_error" "$chat_request_ran"
+}
+
 capture_context_evidence() {
   # These snapshots have no runtime-issued request identity. They remain only
   # as negative-test inputs; accepting them would recreate the attribution bug.
   return 1
-}
-
-record_context_session_block() {
-  local model=$1 tier_name=$2 error=$3
-  record_result context "$model" /api/chat "${tier_name}_execution" BLOCKED 0 - - - - "$error"
-  record_result context "$model" /api/show "${tier_name}_effective_context" BLOCKED 0 - - - - "$error"
 }
 
 gate_embeddings() {
@@ -1064,12 +1300,11 @@ REJECTS
 }
 
 gate_contexts() {
-  local model tier_name
-  for model in 'qwen3.6:27b' 'gpt-oss:20b'; do
-    for tier_name in 8k 10k 32k; do
-      record_context_session_block "${model}-${tier_name}" "$tier_name" request_association_unavailable
-    done
-  done
+  local model tier_name tier
+  while IFS='|' read -r model tier_name tier; do
+    [[ -n $model ]] || continue
+    gate_context_tier "$model" "$tier_name" "$tier"
+  done < <(context_tier_matrix)
 }
 
 gate_discovery_and_survival() {
@@ -1206,7 +1441,14 @@ run_helper_regression_checks() {
   local filler="$tmp_root/self-test-filler.txt" numeric_vectors="$tmp_root/self-test-numeric-vectors.json"
   local non_numeric_vectors="$tmp_root/self-test-non-numeric-vectors.json" stop_body="$tmp_root/self-test-stop.json"
   local context_label='self-test-context' active_stream="$tmp_root/self-test-active.ndjson"
-  local context_results="$tmp_root/self-test-context-results.tsv" context_output="$tmp_root/self-test-context-output.txt"
+  local context_results="$tmp_root/self-test-context-results.tsv" context_preflight_results="$tmp_root/self-test-context-preflight-results.tsv"
+  local context_matrix="$tmp_root/self-test-context-matrix.txt"
+  local context_matrix_output="$tmp_root/self-test-context-matrix-output.txt"
+  local context_prompt="$tmp_root/self-test-context-prompt.txt" context_payload="$tmp_root/self-test-context-payload.json"
+  local context_valid="$tmp_root/self-test-context-valid.json" context_missing="$tmp_root/self-test-context-missing.json"
+  local context_reordered="$tmp_root/self-test-context-reordered.json" context_extra="$tmp_root/self-test-context-extra.json"
+  local context_config_valid="$tmp_root/self-test-context-config-valid.json" context_config_wrong="$tmp_root/self-test-context-config-wrong.json"
+  local context_low_eval="$tmp_root/self-test-context-low-eval.json" context_high_eval="$tmp_root/self-test-context-high-eval.json"
   local completed_stream="$tmp_root/self-test-completed.ndjson" active_pid completed_pid
 
   local markup_body="$tmp_root/self-test-markup.json" clean_body="$tmp_root/self-test-clean.json"
@@ -1323,23 +1565,120 @@ run_helper_regression_checks() {
     return 1
   fi
 
+  printf '%s\n' \
+    'qwen3.6:27b-8k|8k|8192' \
+    'qwen3.6:27b-10k|10k|10240' \
+    'qwen3.6:27b-32k|32k|32768' \
+    'gpt-oss:20b-8k|8k|8192' \
+    'gpt-oss:20b-10k|10k|10240' \
+    'gpt-oss:20b-32k|32k|32768' > "$context_matrix"
+  context_tier_matrix > "$context_matrix_output"
+  cmp -s "$context_matrix" "$context_matrix_output" || return 1
+
+  jq -n '{model_info:{"general.context_length":8192}}' > "$context_config_valid"
+  assert_context_alias_config "$context_config_valid" 8192 || return 1
+  jq -n '{model_info:{"general.context_length":10240}}' > "$context_config_wrong"
+  if assert_context_alias_config "$context_config_wrong" 8192; then
+    return 1
+  fi
+
+  context_prompt_size_ok 960 1000 || return 1
+  if context_prompt_size_ok 1000 1000; then
+    return 1
+  fi
+  if context_prompt_size_ok 940 1000; then
+    return 1
+  fi
+  context_prompt_size_ok 7783 8192 || return 1
+  if context_prompt_size_ok 7782 8192; then
+    return 1
+  fi
+  context_marker_positions_ok 1000 50 500 950 || return 1
+  if context_marker_positions_ok 1000 50 500 800; then
+    return 1
+  fi
+
+  local context_marker_a='NOLLAMA_NEEDLE_A_qwen_3_6_27b_8k_8192'
+  local context_marker_b='NOLLAMA_NEEDLE_B_qwen_3_6_27b_8k_8192'
+  local context_marker_c='NOLLAMA_NEEDLE_C_qwen_3_6_27b_8k_8192'
+  write_context_prompt "$context_prompt" 1000 "$context_marker_a" "$context_marker_b" "$context_marker_c"
+  grep -Fq "$context_marker_a" "$context_prompt" || return 1
+  grep -Fq "$context_marker_b" "$context_prompt" || return 1
+  grep -Fq "$context_marker_c" "$context_prompt" || return 1
+  grep -Fq 'Reply with only the three sentinels, separated by spaces.' "$context_prompt" || return 1
+  write_context_chat_payload 'qwen3.6:27b-8k' 8192 "$context_prompt" "$context_payload"
+  jq -e --arg model 'qwen3.6:27b-8k' --arg prompt "$(<"$context_prompt")" '
+    .model == $model and .stream == false and .think == false and .keep_alive == 0 and
+    .options == {num_ctx:8192,num_predict:512,temperature:0} and
+    .messages == [{role:"user",content:$prompt}]
+  ' "$context_payload" >/dev/null || return 1
+
+  jq -n --arg a "$context_marker_a" --arg b "$context_marker_b" --arg c "$context_marker_c" '
+    {done:true,done_reason:"stop",prompt_eval_count:960,message:{content:($a+" "+$b+" "+$c)}}
+  ' > "$context_valid"
+  assert_context_response "$context_valid" "$context_marker_a" "$context_marker_b" "$context_marker_c" 950 1000 || return 1
+  jq -n --arg a "$context_marker_a" --arg b "$context_marker_b" --arg c "$context_marker_c" '
+    {done:true,done_reason:"stop",prompt_eval_count:960,message:{content:($a+" "+$c+" "+$b)}}
+  ' > "$context_reordered"
+  if assert_context_response "$context_reordered" "$context_marker_a" "$context_marker_b" "$context_marker_c" 950 1000; then
+    return 1
+  fi
+  jq -n --arg a "$context_marker_a" --arg b "$context_marker_b" --arg c "$context_marker_c" '
+    {done:true,done_reason:"stop",prompt_eval_count:960,message:{content:("prefix "+$a+" "+$b+" "+$c)}}
+  ' > "$context_extra"
+  if assert_context_response "$context_extra" "$context_marker_a" "$context_marker_b" "$context_marker_c" 950 1000; then
+    return 1
+  fi
+  jq -n --arg a "$context_marker_a" --arg b "$context_marker_b" '
+    {done:true,done_reason:"stop",prompt_eval_count:960,message:{content:($a+" "+$b)}}
+  ' > "$context_missing"
+  if assert_context_response "$context_missing" "$context_marker_a" "$context_marker_b" "$context_marker_c" 950 1000; then
+    return 1
+  fi
+  jq -n --arg a "$context_marker_a" --arg b "$context_marker_b" --arg c "$context_marker_c" '
+    {done:true,done_reason:"stop",prompt_eval_count:900,message:{content:($a+" "+$b+" "+$c)}}
+  ' > "$context_low_eval"
+  if assert_context_response "$context_low_eval" "$context_marker_a" "$context_marker_b" "$context_marker_c" 950 1000; then
+    return 1
+  fi
+  jq -n --arg a "$context_marker_a" --arg b "$context_marker_b" --arg c "$context_marker_c" '
+    {done:true,done_reason:"stop",prompt_eval_count:1000,message:{content:($a+" "+$b+" "+$c)}}
+  ' > "$context_high_eval"
+  if assert_context_response "$context_high_eval" "$context_marker_a" "$context_marker_b" "$context_marker_c" 950 1000; then
+    return 1
+  fi
+
+  [[ $(context_failure_status 32768 resource_exhausted) == OUTSIDE-ENVELOPE ]] || return 1
+  [[ $(context_failure_status 10240 resource_exhausted) == BLOCKED ]] || return 1
+  [[ $(context_failure_status 32768 server_error) == BLOCKED ]] || return 1
+
+  printf 'gate\tmodel\troute\tattempt\tstatus\tlatency_ms\tresponse_keys\tvector_dimensions\ttoken_count\teffective_context\terror_class\n' > "$context_preflight_results"
+  tsv_summary="$context_preflight_results"
+  HTTP_LATENCY_MS=99
+  record_context_preflight_rows self-test-model 8k BLOCKED "$tmp_root/self-test-context-no-response.json" context_alias_unverified
+  awk -F '\t' '
+    NR == 1 { next }
+    { rows++; if ($3 != "/api/show" || $5 != "BLOCKED" || $6 != "99" || $7 != "-" || $9 != "-" || $10 != "-" || $11 != "context_alias_unverified") invalid=1 }
+    END { exit (rows == 2 && !invalid) ? 0 : 1 }
+  ' "$context_preflight_results" || return 1
+
   printf 'gate\tmodel\troute\tattempt\tstatus\tlatency_ms\tresponse_keys\tvector_dimensions\ttoken_count\teffective_context\terror_class\n' > "$context_results"
   tsv_summary=$context_results
   blocked_count=0
   outside_envelope_count=0
-  gate_contexts > "$context_output"
+  HTTP_LATENCY_MS=1
+  while IFS='|' read -r model tier_name tier; do
+    record_context_rows "$model" "$tier_name" PASS "$context_valid" 960 '>=960' - 1
+  done < "$context_matrix"
   awk -F '\t' '
     NR == 1 { next }
     {
       rows++
-      if ($1 != "context" || $5 != "BLOCKED" || $11 != "request_association_unavailable") invalid=1
+      if ($1 != "context" || $3 != "/api/chat" || $5 != "PASS" || $9 != "960" || $10 != ">=960") invalid=1
     }
     END { exit (rows == 12 && !invalid) ? 0 : 1 }
   ' "$context_results" || return 1
-  [[ $blocked_count == 12 && $outside_envelope_count == 0 ]] || return 1
-  if grep -Eq '^((PASS)|(OUTSIDE-ENVELOPE)) context ' "$context_output"; then
-    return 1
-  fi
+  [[ $blocked_count == 0 && $outside_envelope_count == 0 ]] || return 1
 
   printf '%s\n' '{"done":false,"message":{"content":"partial"}}' > "$active_stream"
   sleep 30 &

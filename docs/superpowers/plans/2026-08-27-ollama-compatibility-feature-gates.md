@@ -481,11 +481,16 @@ For each model and each alias in {8k,10k,32k}:
 
 Require successful completion, all three needles, no OOM, no CPU spill, and evidence that the requested tier was effective. An 8K or 10K failure is a compatibility failure. A 32K failure caused by the 24 GiB VRAM envelope is recorded as OUTSIDE-ENVELOPE for that model/tier and does not erase a passing lower tier; an unexplained failure remains a blocker. Never call a silently reduced context a pass.
 
-For the pinned v4.9.0 deployment used in this phase, the runtime and ingress
-topology do not provide request-correlated GPU allocation evidence. Until that
-evidence exists, execute this gate fail-closed and record every tier as
-`BLOCKED/request_association_unavailable`; do not infer PASS or
-OUTSIDE-ENVELOPE from shared container/GPU snapshots.
+For the pinned v4.9.0 deployment used in the original phase, the runtime and
+ingress topology did not provide request-correlated GPU allocation evidence.
+The 2026-08-30 readiness handoff explicitly adopts behavioral qualification as
+the closure criterion for this follow-up: exact alias configuration from
+`/api/show`, tokenizer-measured prompt sizing, marker-position checks, and
+exact ordered needle recall may record PASS at the tested boundary. This does
+not claim backend `n_ctx` telemetry or infer an allocation from shared
+container/GPU snapshots. `capture_context_evidence()` remains a negative
+regression helper for the unavailable allocation-only evidence; a tier without
+the behavioral checks above remains fail-closed.
 
 - [ ] **Step 7: Run discovery, framing, and error-survival checks**
 

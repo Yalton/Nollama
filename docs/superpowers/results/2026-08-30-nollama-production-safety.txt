@@ -1,0 +1,17 @@
+Production safety capture
+
+endpoint=127.0.0.1:11434
+scope=version probe only
+methods_issued=GET /api/version
+request_bodies_sent=0
+mutating_requests=0
+generation_requests=0
+version_before=0.32.12
+version_after=0.32.12
+soak_cycle_checks=23
+final_version=0.32.12
+
+The qualification and staging-soak checks against the production endpoint were
+limited to GET /api/version. No production /api/chat, /v1/chat/completions,
+embedding, unload, or other generation request was sent. No cutover or service
+mutation was performed.

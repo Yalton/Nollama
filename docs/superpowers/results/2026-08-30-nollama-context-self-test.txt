@@ -1,0 +1,22 @@
+Captured stdout from:
+  bash deploy/localai/compat/feature-gates.sh --self-test
+
+The first two BLOCKED rows are the intentional preflight-negative fixture;
+the self-test asserts that these rows are attributed to /api/show with the
+issued preflight latency and no chat attribution. The following twelve PASS
+rows are the mocked twelve-row matrix.
+BLOCKED context model=self-test-model route=/api/show attempt=8k_alias_config error_class=context_alias_unverified
+BLOCKED context model=self-test-model route=/api/show attempt=8k_effective_context error_class=context_alias_unverified
+PASS context model=qwen3.6:27b-8k route=/api/chat attempt=8k_execution
+PASS context model=qwen3.6:27b-8k route=/api/chat attempt=8k_effective_context
+PASS context model=qwen3.6:27b-10k route=/api/chat attempt=10k_execution
+PASS context model=qwen3.6:27b-10k route=/api/chat attempt=10k_effective_context
+PASS context model=qwen3.6:27b-32k route=/api/chat attempt=32k_execution
+PASS context model=qwen3.6:27b-32k route=/api/chat attempt=32k_effective_context
+PASS context model=gpt-oss:20b-8k route=/api/chat attempt=8k_execution
+PASS context model=gpt-oss:20b-8k route=/api/chat attempt=8k_effective_context
+PASS context model=gpt-oss:20b-10k route=/api/chat attempt=10k_execution
+PASS context model=gpt-oss:20b-10k route=/api/chat attempt=10k_effective_context
+PASS context model=gpt-oss:20b-32k route=/api/chat attempt=32k_execution
+PASS context model=gpt-oss:20b-32k route=/api/chat attempt=32k_effective_context
+helper regression checks: PASS

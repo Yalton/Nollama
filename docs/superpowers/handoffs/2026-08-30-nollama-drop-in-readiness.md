@@ -1,8 +1,22 @@
 # Nollama Drop-In Readiness Handoff
 
 **Date:** 2026-08-30
-**Status:** Backend qualified for cutover; three narrow gaps open; no cutover performed
-**Next action:** Close issue #4 (context tiers), then run a soak
+**Status:** Context tiers behaviorally qualified and staging soak passed; two narrow model gaps remain; no cutover performed
+**Next action:** Review the evidence, optionally close issue #4, then make any cutover a separate user-initiated step
+
+## Continuation update — 2026-08-30
+
+Issue #4's six context aliases were qualified on staging with tokenizer-sized
+prompts, three-position needle recall, exact ordered output checks, and
+`/api/show` alias configuration verification. The final targeted matrix was
+12/12 PASS. A corrected two-hour staging soak completed 23/23 cycles with no
+fatal log matches. Production Ollama on port 11434 was version-probed only;
+no generation or cutover request was sent.
+
+Detailed captures are in
+`docs/superpowers/results/2026-08-30-nollama-context-tiers.md`. The remaining
+model limitations are the previously documented GPT-OSS grammar/schema gaps;
+they are not silently reclassified by this continuation.
 
 ## User goal
 
