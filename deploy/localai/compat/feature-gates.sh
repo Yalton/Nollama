@@ -556,9 +556,15 @@ context_token_count() {
   jq -r '.tokens | length' "$body"
 }
 
+# Ollama keys the context length by architecture ("qwen35.context_length"), and
+# so does this server once it can read the GGUF header. A model with no
+# readable header still reports it under "general.". Either is the alias's
+# servable ceiling; exactly one must be present and equal to the tier.
 assert_context_alias_config() {
   local body=$1 tier=$2
-  jq -e --argjson tier "$tier" '.model_info["general.context_length"] == $tier' "$body" >/dev/null
+  jq -e --argjson tier "$tier" '
+    [.model_info | to_entries[] | select(.key | endswith(".context_length")) | .value] == [$tier]
+  ' "$body" >/dev/null
 }
 
 context_prompt_size_ok() {
@@ -1168,6 +1174,127 @@ ROUTES
   fi
 }
 
+# Native errors are a plain string under .error. An object there is OpenAI's
+# dialect: jq's has("error") accepts it, and an Ollama client cannot render it.
+assert_ollama_error_string() {
+  jq -e 'type == "object" and (.error | type == "string") and (.error | length > 0)' "$1" >/dev/null
+}
+
+# A partial transfer in the model directory is not a model.
+assert_tags_no_partials() {
+  jq -e '[.models[].name | select(test("\\.(part|partial|tmp|download|crdownload)(:|$)"))] | length == 0' "$1" >/dev/null
+}
+
+# The header, not the backend name: a client picks a prompt dialect from the
+# family and sizes its conversation from context_length.
+assert_tags_gguf_details() {
+  local model=$1 body=$2
+  jq -e --arg model "$model" '
+    [.models[] | select(.name == $model)] | length == 1 and
+    (.[0].details.family | type == "string" and length > 0 and . != "llama-cpp") and
+    (.[0].details.context_length | type == "number" and . > 0)
+  ' "$body" >/dev/null
+}
+
+# raw_request posts a body with no Content-Type override, which makes curl
+# send application/x-www-form-urlencoded. Ollama decodes JSON regardless, and
+# plenty of scripts and clients rely on that. request() always sets the JSON
+# header, which is how a server that depends on it passed every other gate.
+raw_request() {
+  local route=$1 request_body=$2 response_body=$3 curl_meta
+  HTTP_STATUS=000
+  HTTP_LATENCY_MS=0
+  curl_meta=$(curl -sS --connect-timeout 5 --max-time "$curl_max_time" \
+    -X POST --data-binary "@$request_body" \
+    -o "$response_body" -w '%{http_code} %{time_total}' "$base_url$route" \
+    2>>"$tmp_root/curl-errors") || return 1
+  HTTP_STATUS=${curl_meta%% *}
+  HTTP_LATENCY_MS=$(awk -v seconds="${curl_meta#* }" 'BEGIN { printf "%.0f", seconds * 1000 }')
+}
+
+# What real clients do that the rest of the matrix does not: omit the JSON
+# Content-Type, use the names /api/tags hands them, and read .error as text.
+gate_client_fidelity() {
+  local tags="$tmp_root/fidelity-tags.json" payload="$tmp_root/fidelity-payload.json"
+  local response="$tmp_root/fidelity-response.json" name unresolved=''
+
+  if request_expect_2xx GET /api/tags '' "$tags" && assert_tags_no_partials "$tags"; then
+    record_body_result client_fidelity - /api/tags no_partial_downloads PASS "$tags" - - - -
+  else
+    record_body_result client_fidelity - /api/tags no_partial_downloads BLOCKED "$tags" - - - contract_failure
+  fi
+
+  if assert_tags_gguf_details 'qwen3.6:27b' "$tags"; then
+    record_body_result client_fidelity 'qwen3.6:27b' /api/tags gguf_details PASS "$tags" - - - -
+  else
+    record_body_result client_fidelity 'qwen3.6:27b' /api/tags gguf_details BLOCKED "$tags" - - - contract_failure
+  fi
+
+  # Every advertised name must describe itself, asked the way clients ask:
+  # by "model", without a JSON Content-Type.
+  while IFS= read -r name; do
+    [[ -n $name ]] || continue
+    jq -n --arg model "$name" '{model: $model}' > "$payload"
+    raw_request /api/show "$payload" "$response" || :
+    if [[ ! $HTTP_STATUS =~ ^2 ]]; then
+      unresolved+="${unresolved:+,}$name"
+    fi
+  done < <(jq -r '.models[].name' "$tags")
+  if [[ -z $unresolved ]]; then
+    record_body_result client_fidelity - /api/show advertised_names_resolve PASS "$tags" - - - -
+  else
+    printf 'unresolved advertised names: %s\n' "$unresolved" >&2
+    record_body_result client_fidelity - /api/show advertised_names_resolve BLOCKED "$tags" - - - contract_failure
+  fi
+
+  # An untagged configuration is advertised as name:latest and must be usable
+  # under that spelling on the inference routes, not only on /api/show. The
+  # 404 for an unknown model comes from the same resolver, so a name that
+  # resolves is one that does not produce it.
+  unresolved=''
+  while IFS= read -r name; do
+    [[ -n $name ]] || continue
+    jq -n --arg model "$name" '{model: $model, input: []}' > "$payload"
+    raw_request /api/embed "$payload" "$response" || :
+    if [[ $HTTP_STATUS == 404 ]]; then
+      unresolved+="${unresolved:+,}$name"
+    fi
+  done < <(jq -r '.models[].name | select(endswith(":latest"))' "$tags")
+  if [[ -z $unresolved ]]; then
+    record_body_result client_fidelity - /api/embed latest_spelling_resolves PASS "$tags" - - - -
+  else
+    printf 'advertised :latest names the inference path rejects: %s\n' "$unresolved" >&2
+    record_body_result client_fidelity - /api/embed latest_spelling_resolves BLOCKED "$tags" - - - contract_failure
+  fi
+
+  printf '%s' '{"model":"no-such-model:latest","messages":[{"role":"user","content":"hi"}],"stream":false}' > "$payload"
+  if raw_request /api/chat "$payload" "$response" && [[ $HTTP_STATUS == 404 ]] \
+    && assert_ollama_error_string "$response"; then
+    record_body_result client_fidelity - /api/chat unknown_model_string_error PASS "$response" - - - -
+  else
+    record_body_result client_fidelity - /api/chat unknown_model_string_error BLOCKED "$response" - - - contract_failure
+  fi
+
+  printf '%s' '{"messages":[{"role":"user","content":"hi"}],"stream":false}' > "$payload"
+  if raw_request /api/chat "$payload" "$response" && [[ $HTTP_STATUS == 400 ]] \
+    && assert_ollama_error_string "$response"; then
+    record_body_result client_fidelity - /api/chat missing_model_refused PASS "$response" - - - -
+  else
+    record_body_result client_fidelity - /api/chat missing_model_refused BLOCKED "$response" - - - contract_failure
+  fi
+
+  # The decisive one: without the header the body used to bind to nothing, and
+  # the server answered as whichever model was resident, streaming.
+  jq -n '{model: "qwen3.6:27b", stream: false, options: {num_predict: 8},
+          messages: [{role: "user", content: "Reply with the single word OK."}]}' > "$payload"
+  if raw_request /api/chat "$payload" "$response" && [[ $HTTP_STATUS =~ ^2 ]] \
+    && jq -e '.model == "qwen3.6:27b" and .done == true' "$response" >/dev/null; then
+    record_body_result client_fidelity 'qwen3.6:27b' /api/chat no_content_type PASS "$response" - - - -
+  else
+    record_body_result client_fidelity 'qwen3.6:27b' /api/chat no_content_type BLOCKED "$response" - - - "$(error_class "$response")"
+  fi
+}
+
 gate_metadata() {
   local response="$tmp_root/metadata-tags.json"
   if request_expect_2xx GET /api/tags '' "$response" && assert_tags_metadata "$response"; then
@@ -1471,6 +1598,27 @@ run_helper_regression_checks() {
   printf '%s\n' '{"message":{"content":"It is clear in Madison."}}' > "$clean_body"
   assert_no_tool_markup "$clean_body" || return 1
 
+  # has("error") is not enough: an OpenAI error object satisfies it.
+  local error_string="$tmp_root/self-test-error-string.json" error_object="$tmp_root/self-test-error-object.json"
+  printf '%s\n' '{"error":"model '"'"'x'"'"' not found"}' > "$error_string"
+  printf '%s\n' '{"error":{"code":404,"message":"model \"x\" not found","type":"invalid_request_error"}}' > "$error_object"
+  assert_ollama_error_string "$error_string" || return 1
+  if assert_ollama_error_string "$error_object"; then
+    return 1
+  fi
+
+  local tags_clean="$tmp_root/self-test-tags-clean.json" tags_partial="$tmp_root/self-test-tags-partial.json"
+  printf '%s\n' '{"models":[{"name":"real:latest","details":{"family":"qwen35","context_length":32768}},{"name":"bare:latest","details":{"family":"llama-cpp"}}]}' > "$tags_clean"
+  printf '%s\n' '{"models":[{"name":"real:latest"},{"name":"half.gguf.part:latest"}]}' > "$tags_partial"
+  assert_tags_no_partials "$tags_clean" || return 1
+  if assert_tags_no_partials "$tags_partial"; then
+    return 1
+  fi
+  assert_tags_gguf_details 'real:latest' "$tags_clean" || return 1
+  if assert_tags_gguf_details 'bare:latest' "$tags_clean"; then
+    return 1
+  fi
+
   # A load cooldown is resource exhaustion cascading, not a contract failure.
   local cooldown_body="$tmp_root/self-test-cooldown.json"
   printf '%s\n' '{"error":"model load is in cooldown after a recent failure; retry after 2s"}' > "$cooldown_body"
@@ -1747,6 +1895,7 @@ gate_structured_output
 gate_vision
 gate_generate
 gate_metadata
+gate_client_fidelity
 gate_management
 gate_contexts
 gate_discovery_and_survival

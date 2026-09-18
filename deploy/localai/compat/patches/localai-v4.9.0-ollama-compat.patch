@@ -2423,6 +2423,309 @@ index 0000000..e0d1409
 +		Expect(decoded["error"]).To(ContainSubstring("unsupported modality"))
 +	})
 +})
+diff --git a/core/http/endpoints/ollama/gguf_info.go b/core/http/endpoints/ollama/gguf_info.go
+new file mode 100644
+index 0000000..137c4bd
+--- /dev/null
++++ b/core/http/endpoints/ollama/gguf_info.go
+@@ -0,0 +1,128 @@
++package ollama
++
++import (
++	"fmt"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++
++	gguf "github.com/gpustack/gguf-parser-go"
++)
++
++// ggufInfo is what the listing routes report from a model's own GGUF header.
++//
++// Clients read these to decide how to drive a model: the architecture to pick
++// a prompt dialect, the context length to size a conversation. Reporting the
++// backend name as the family and nothing else told them only that LocalAI was
++// on the other end.
++type ggufInfo struct {
++	Architecture    string
++	ParameterSize   string
++	Quantization    string
++	ContextLength   uint64
++	EmbeddingLength uint64
++	// Scalars are the header's non-array key-values, as Ollama lists them in
++	// model_info. Arrays (the tokenizer vocabulary) are left out, as Ollama
++	// leaves them out unless asked for verbose output.
++	Scalars map[string]any
++}
++
++type ggufInfoCacheEntry struct {
++	size    int64
++	modTime int64
++	info    *ggufInfo
++}
++
++// ggufInfoCache keeps parsed headers by path. /api/tags walks every model on
++// every call, and clients poll it; the header only changes when the file does.
++var ggufInfoCache sync.Map
++
++// readGGUFInfo parses the header of modelFile under modelPath. It returns nil
++// for anything that is not a readable GGUF: a remote backend, a missing file,
++// a partial download. Callers degrade to filename-derived details.
++func readGGUFInfo(modelPath, modelFile string) *ggufInfo {
++	if modelPath == "" || modelFile == "" {
++		return nil
++	}
++	path := filepath.Join(modelPath, modelFile)
++	stat, err := os.Stat(path)
++	if err != nil || stat.IsDir() {
++		return nil
++	}
++
++	if cached, ok := ggufInfoCache.Load(path); ok {
++		entry := cached.(ggufInfoCacheEntry)
++		if entry.size == stat.Size() && entry.modTime == stat.ModTime().UnixNano() {
++			return entry.info
++		}
++	}
++
++	info := parseGGUFInfo(path)
++	ggufInfoCache.Store(path, ggufInfoCacheEntry{
++		size:    stat.Size(),
++		modTime: stat.ModTime().UnixNano(),
++		info:    info,
++	})
++	return info
++}
++
++func parseGGUFInfo(path string) (info *ggufInfo) {
++	// The parser panics on some truncated files; a listing must survive them.
++	defer func() {
++		if recover() != nil {
++			info = nil
++		}
++	}()
++
++	file, err := gguf.ParseGGUFFile(path, gguf.UseMMap(), gguf.SkipLargeMetadata())
++	if err != nil {
++		return nil
++	}
++
++	metadata := file.Metadata()
++	architecture := file.Architecture()
++	info = &ggufInfo{
++		Architecture:    metadata.Architecture,
++		Quantization:    quantizationName(metadata.FileType),
++		ContextLength:   architecture.MaximumContextLength,
++		EmbeddingLength: architecture.EmbeddingLength,
++		Scalars:         map[string]any{},
++	}
++	if metadata.Parameters > 0 {
++		info.ParameterSize = formatParameterSize(uint64(metadata.Parameters))
++		info.Scalars["general.parameter_count"] = uint64(metadata.Parameters)
++	}
++	for _, kv := range file.Header.MetadataKV {
++		if kv.ValueType == gguf.GGUFMetadataValueTypeArray {
++			continue
++		}
++		info.Scalars[kv.Key] = kv.Value
++	}
++	return info
++}
++
++// formatParameterSize renders a parameter count the way Ollama does: "27.8B",
++// "568M".
++func formatParameterSize(count uint64) string {
++	switch {
++	case count >= 1_000_000_000:
++		return fmt.Sprintf("%.1fB", float64(count)/1e9)
++	case count >= 1_000_000:
++		return fmt.Sprintf("%.0fM", float64(count)/1e6)
++	case count >= 1_000:
++		return fmt.Sprintf("%.0fK", float64(count)/1e3)
++	default:
++		return fmt.Sprintf("%d", count)
++	}
++}
++
++// quantizationName renders a file type as Ollama spells it ("Q4_K_M"). A type
++// newer than the parser knows yields "", and the filename is consulted instead.
++func quantizationName(fileType gguf.GGUFFileType) string {
++	name := fileType.String()
++	if !strings.HasPrefix(name, "MOSTLY_") {
++		return ""
++	}
++	return strings.TrimPrefix(name, "MOSTLY_")
++}
+diff --git a/core/http/endpoints/ollama/gguf_info_test.go b/core/http/endpoints/ollama/gguf_info_test.go
+new file mode 100644
+index 0000000..4e80f87
+--- /dev/null
++++ b/core/http/endpoints/ollama/gguf_info_test.go
+@@ -0,0 +1,163 @@
++package ollama_test
++
++import (
++	"bytes"
++	"encoding/binary"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++
++	"github.com/labstack/echo/v4"
++	"github.com/mudler/LocalAI/core/config"
++	"github.com/mudler/LocalAI/core/http/endpoints/ollama"
++	"github.com/mudler/LocalAI/core/schema"
++	"github.com/mudler/LocalAI/pkg/model"
++	"github.com/mudler/LocalAI/pkg/system"
++	. "github.com/onsi/ginkgo/v2"
++	. "github.com/onsi/gomega"
++)
++
++// minimalGGUF writes a header-only GGUF v3 file: no tensors, just the
++// key-values the listing routes read.
++func minimalGGUF(architecture string, contextLength, embeddingLength uint32) []byte {
++	var buffer bytes.Buffer
++	write := func(value any) { _ = binary.Write(&buffer, binary.LittleEndian, value) }
++	writeString := func(value string) {
++		write(uint64(len(value)))
++		buffer.WriteString(value)
++	}
++	const typeUint32, typeString = uint32(4), uint32(8)
++
++	buffer.WriteString("GGUF")
++	write(uint32(3)) // version
++	write(uint64(0)) // tensors
++	write(uint64(3)) // key-values
++
++	writeString("general.architecture")
++	write(typeString)
++	writeString(architecture)
++
++	writeString(architecture + ".context_length")
++	write(typeUint32)
++	write(contextLength)
++
++	writeString(architecture + ".embedding_length")
++	write(typeUint32)
++	write(embeddingLength)
++
++	return buffer.Bytes()
++}
++
++var _ = Describe("GGUF-derived model metadata", func() {
++	var (
++		e      *echo.Echo
++		tmpDir string
++		bcl    *config.ModelConfigLoader
++	)
++
++	BeforeEach(func() {
++		var err error
++		e = echo.New()
++		tmpDir, err = os.MkdirTemp("", "ollama-gguf-test-*")
++		Expect(err).ToNot(HaveOccurred())
++		bcl = config.NewModelConfigLoader(tmpDir)
++	})
++
++	AfterEach(func() {
++		_ = os.RemoveAll(tmpDir)
++	})
++
++	writeConfig := func(name, yaml string) {
++		path := filepath.Join(tmpDir, name+".yaml")
++		Expect(os.WriteFile(path, []byte(yaml), 0o644)).To(Succeed())
++		Expect(bcl.ReadModelConfig(path)).To(Succeed())
++	}
++
++	show := func(name string) schema.OllamaShowResponse {
++		req := httptest.NewRequest(http.MethodPost, "/api/show", strings.NewReader(`{"model":"`+name+`"}`))
++		req.Header.Set("Content-Type", "application/json")
++		rec := httptest.NewRecorder()
++		Expect(ollama.ShowModelEndpoint(bcl, tmpDir)(e.NewContext(req, rec))).To(Succeed())
++		Expect(rec.Code).To(Equal(http.StatusOK))
++		var resp schema.OllamaShowResponse
++		Expect(json.Unmarshal(rec.Body.Bytes(), &resp)).To(Succeed())
++		return resp
++	}
++
++	It("reports the architecture and lengths from the GGUF header", func() {
++		Expect(os.WriteFile(filepath.Join(tmpDir, "real.gguf"), minimalGGUF("qwen35", 262144, 5120), 0o644)).To(Succeed())
++		writeConfig("real", "name: real\nbackend: llama-cpp\nparameters:\n  model: real.gguf\n")
++
++		resp := show("real")
++		Expect(resp.Details.Family).To(Equal("qwen35"))
++		Expect(resp.Details.Families).To(Equal([]string{"qwen35"}))
++		Expect(resp.Details.ContextLength).To(BeEquivalentTo(262144))
++		Expect(resp.Details.EmbeddingLength).To(BeEquivalentTo(5120))
++		Expect(resp.ModelInfo).To(HaveKeyWithValue("general.architecture", "qwen35"))
++		Expect(resp.ModelInfo).To(HaveKeyWithValue("qwen35.context_length", BeEquivalentTo(262144)))
++		Expect(resp.ModelInfo).To(HaveKeyWithValue("qwen35.embedding_length", BeEquivalentTo(5120)))
++	})
++
++	It("reports the configured ceiling when it is below the trained context", func() {
++		Expect(os.WriteFile(filepath.Join(tmpDir, "capped.gguf"), minimalGGUF("qwen35", 262144, 5120), 0o644)).To(Succeed())
++		writeConfig("capped", "name: capped\nbackend: llama-cpp\ncontext_size: 32768\nparameters:\n  model: capped.gguf\n")
++
++		resp := show("capped")
++		Expect(resp.Details.ContextLength).To(BeEquivalentTo(32768))
++		Expect(resp.ModelInfo).To(HaveKeyWithValue("qwen35.context_length", BeEquivalentTo(32768)))
++	})
++
++	It("never reports more than the model was trained for", func() {
++		Expect(os.WriteFile(filepath.Join(tmpDir, "small.gguf"), minimalGGUF("bert", 512, 1024), 0o644)).To(Succeed())
++		writeConfig("small", "name: small\nbackend: llama-cpp\ncontext_size: 8192\nparameters:\n  model: small.gguf\n")
++
++		Expect(show("small").Details.ContextLength).To(BeEquivalentTo(512))
++	})
++
++	It("falls back to configuration-derived details for an unreadable file", func() {
++		Expect(os.WriteFile(filepath.Join(tmpDir, "broken-7B-Q4_K_M.gguf"), []byte("not a gguf"), 0o644)).To(Succeed())
++		writeConfig("broken", "name: broken\nbackend: llama-cpp\ncontext_size: 4096\nparameters:\n  model: broken-7B-Q4_K_M.gguf\n")
++
++		resp := show("broken")
++		Expect(resp.Details.Family).To(Equal("llama-cpp"))
++		Expect(resp.Details.ParameterSize).To(Equal("7B"))
++		Expect(resp.Details.QuantizationLevel).To(Equal("Q4_K_M"))
++		Expect(resp.ModelInfo).To(HaveKeyWithValue("general.context_length", BeEquivalentTo(4096)))
++	})
++
++	It("lists the configured generation defaults as Modelfile parameters", func() {
++		writeConfig("tuned", "name: tuned\nbackend: llama-cpp\ncontext_size: 32768\nparameters:\n  model: tuned.gguf\n  temperature: 0.6\n  top_k: 20\nstopwords:\n  - \"<|end|>\"\n")
++
++		parameters := show("tuned").Parameters
++		Expect(parameters).To(ContainSubstring("num_ctx                        32768"))
++		Expect(parameters).To(ContainSubstring("temperature                    0.6"))
++		Expect(parameters).To(ContainSubstring("top_k                          20"))
++		Expect(parameters).To(ContainSubstring(`stop                           "<|end|>"`))
++	})
++
++	It("keeps unfinished downloads out of /api/tags", func() {
++		Expect(os.WriteFile(filepath.Join(tmpDir, "real.gguf"), minimalGGUF("llama", 8192, 4096), 0o644)).To(Succeed())
++		Expect(os.WriteFile(filepath.Join(tmpDir, "half.gguf.part"), make([]byte, 64), 0o644)).To(Succeed())
++		writeConfig("real", "name: real\nbackend: llama-cpp\nparameters:\n  model: real.gguf\n")
++
++		systemState, err := system.GetSystemState(system.WithModelPath(tmpDir))
++		Expect(err).ToNot(HaveOccurred())
++		ml := model.NewModelLoader(systemState)
++
++		req := httptest.NewRequest(http.MethodGet, "/api/tags", nil)
++		rec := httptest.NewRecorder()
++		Expect(ollama.ListModelsEndpoint(bcl, ml)(e.NewContext(req, rec))).To(Succeed())
++
++		var resp schema.OllamaListResponse
++		Expect(json.Unmarshal(rec.Body.Bytes(), &resp)).To(Succeed())
++		names := []string{}
++		for _, entry := range resp.Models {
++			names = append(names, entry.Name)
++		}
++		Expect(names).To(ContainElement("real:latest"))
++		Expect(names).ToNot(ContainElement(ContainSubstring(".part")))
++	})
++})
 diff --git a/core/http/endpoints/ollama/helpers.go b/core/http/endpoints/ollama/helpers.go
 index 3eece8e..a630d3a 100644
 --- a/core/http/endpoints/ollama/helpers.go
@@ -3069,7 +3372,7 @@ index 0000000..5b43ed0
 +	})
 +})
 diff --git a/core/http/endpoints/ollama/models.go b/core/http/endpoints/ollama/models.go
-index 60e58b9..57548f1 100644
+index 60e58b9..dfc9a5d 100644
 --- a/core/http/endpoints/ollama/models.go
 +++ b/core/http/endpoints/ollama/models.go
 @@ -1,7 +1,6 @@
@@ -3089,7 +3392,7 @@ index 60e58b9..57548f1 100644
  // ListModelsEndpoint handles Ollama-compatible GET /api/tags
  func ListModelsEndpoint(bcl *config.ModelConfigLoader, ml *model.ModelLoader) echo.HandlerFunc {
  	return func(c echo.Context) error {
-@@ -23,22 +20,25 @@ func ListModelsEndpoint(bcl *config.ModelConfigLoader, ml *model.ModelLoader) ec
+@@ -23,22 +20,29 @@ func ListModelsEndpoint(bcl *config.ModelConfigLoader, ml *model.ModelLoader) ec
  			return ollamaError(c, 500, fmt.Sprintf("failed to list models: %v", err))
  		}
  
@@ -3099,6 +3402,10 @@ index 60e58b9..57548f1 100644
 +		// models without a null check breaks on an empty server.
 +		models := []schema.OllamaModelEntry{}
  		for _, name := range modelNames {
++			if isUnfinishedDownload(name) {
++				continue
++			}
++
  			ollamaName := name
  			if !strings.Contains(ollamaName, ":") {
  				ollamaName += ":latest"
@@ -3107,7 +3414,8 @@ index 60e58b9..57548f1 100644
 -			digest := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(name)))
 +			identity := modelFileIdentity(ml.ModelPath, modelFileName(bcl, name), name)
  
- 			details, caps := modelMetaFromConfig(bcl, name)
+-			details, caps := modelMetaFromConfig(bcl, name)
++			details, caps := modelMetaFromConfig(bcl, ml.ModelPath, name)
  			entry := schema.OllamaModelEntry{
  				Name:         ollamaName,
  				Model:        ollamaName,
@@ -3120,7 +3428,18 @@ index 60e58b9..57548f1 100644
  				Details:      details,
  				Capabilities: caps,
  			}
-@@ -65,10 +65,7 @@ func ShowModelEndpoint(bcl *config.ModelConfigLoader) echo.HandlerFunc {
+@@ -50,7 +54,9 @@ func ListModelsEndpoint(bcl *config.ModelConfigLoader, ml *model.ModelLoader) ec
+ }
+ 
+ // ShowModelEndpoint handles Ollama-compatible POST /api/show
+-func ShowModelEndpoint(bcl *config.ModelConfigLoader) echo.HandlerFunc {
++// modelPath locates the weights so the response can carry the GGUF header's
++// own metadata; empty means configuration-derived details only.
++func ShowModelEndpoint(bcl *config.ModelConfigLoader, modelPath string) echo.HandlerFunc {
+ 	return func(c echo.Context) error {
+ 		var req schema.OllamaShowRequest
+ 		if err := c.Bind(&req); err != nil {
+@@ -65,20 +71,18 @@ func ShowModelEndpoint(bcl *config.ModelConfigLoader) echo.HandlerFunc {
  			return ollamaError(c, 400, "name is required")
  		}
  
@@ -3132,7 +3451,21 @@ index 60e58b9..57548f1 100644
  		if !exists {
  			return ollamaError(c, 404, fmt.Sprintf("model '%s' not found", name))
  		}
-@@ -91,7 +88,10 @@ func ListRunningEndpoint(bcl *config.ModelConfigLoader, ml *model.ModelLoader) e
+ 
++		info := readGGUFInfo(modelPath, cfg.Model)
+ 		resp := schema.OllamaShowResponse{
+ 			Modelfile:    fmt.Sprintf("FROM %s", cfg.Model),
+-			Parameters:   "",
++			Parameters:   modelParameters(&cfg),
+ 			Template:     cfg.TemplateConfig.Chat,
+-			Details:      modelDetailsFromModelConfig(&cfg),
+-			ModelInfo:    modelInfoFromModelConfig(&cfg),
++			Details:      modelDetails(&cfg, info),
++			ModelInfo:    modelInfo(&cfg, info),
+ 			Capabilities: modelCapabilities(&cfg),
+ 		}
+ 
+@@ -91,7 +95,10 @@ func ListRunningEndpoint(bcl *config.ModelConfigLoader, ml *model.ModelLoader) e
  	return func(c echo.Context) error {
  		loadedModels := ml.ListLoadedModels()
  
@@ -3144,10 +3477,11 @@ index 60e58b9..57548f1 100644
  		for _, m := range loadedModels {
  			name := m.ID
  			ollamaName := name
-@@ -99,15 +99,22 @@ func ListRunningEndpoint(bcl *config.ModelConfigLoader, ml *model.ModelLoader) e
+@@ -99,15 +106,22 @@ func ListRunningEndpoint(bcl *config.ModelConfigLoader, ml *model.ModelLoader) e
  				ollamaName += ":latest"
  			}
  
+-			details, caps := modelMetaFromConfig(bcl, name)
 +			identity := modelFileIdentity(ml.ModelPath, modelFileName(bcl, name), name)
 +
 +			// A loaded model's weights are resident, so its on-disk size is
@@ -3155,7 +3489,7 @@ index 60e58b9..57548f1 100644
 +			// clients nothing was resident at all. This does not account for
 +			// KV cache, and it attributes the whole model to VRAM, which
 +			// holds for the GPU-backed configuration this serves.
- 			details, caps := modelMetaFromConfig(bcl, name)
++			details, caps := modelMetaFromConfig(bcl, ml.ModelPath, name)
  			entry := schema.OllamaPsEntry{
  				Name:         ollamaName,
  				Model:        ollamaName,
@@ -3170,7 +3504,27 @@ index 60e58b9..57548f1 100644
  				Capabilities: caps,
  			}
  			models = append(models, entry)
-@@ -120,7 +127,7 @@ func ListRunningEndpoint(bcl *config.ModelConfigLoader, ml *model.ModelLoader) e
+@@ -117,10 +131,27 @@ func ListRunningEndpoint(bcl *config.ModelConfigLoader, ml *model.ModelLoader) e
+ 	}
+ }
+ 
++// unfinishedDownloadSuffixes mark a loose file in the model directory as a
++// transfer in progress rather than a model.
++var unfinishedDownloadSuffixes = []string{".part", ".partial", ".tmp", ".download", ".crdownload"}
++
++// isUnfinishedDownload keeps partial transfers out of /api/tags. LocalAI lists
++// any loose file it does not recognise as a model, so an interrupted download
++// was advertised as one that every request then failed to load.
++func isUnfinishedDownload(name string) bool {
++	lowered := strings.ToLower(name)
++	for _, suffix := range unfinishedDownloadSuffixes {
++		if strings.HasSuffix(lowered, suffix) {
++			return true
++		}
++	}
++	return false
++}
++
  // VersionEndpoint handles Ollama-compatible GET /api/version
  func VersionEndpoint() echo.HandlerFunc {
  	return func(c echo.Context) error {
@@ -3179,10 +3533,13 @@ index 60e58b9..57548f1 100644
  	}
  }
  
-@@ -134,15 +141,40 @@ func HeartbeatEndpoint() echo.HandlerFunc {
+@@ -134,43 +165,165 @@ func HeartbeatEndpoint() echo.HandlerFunc {
  // modelMetaFromConfig fetches the ModelConfig for `name` and derives both the
  // Ollama details block and capability list. Returns zero values when the model
  // is not configured.
+-func modelMetaFromConfig(bcl *config.ModelConfigLoader, name string) (schema.OllamaModelDetails, []string) {
+-	configName := strings.Split(name, ":")[0]
+-	cfg, exists := bcl.GetModelConfig(configName)
 +// modelFileName resolves the weights file a model config points at, so the
 +// listing endpoints can report its real size and modification time. An empty
 +// result means there is nothing local to stat.
@@ -3194,16 +3551,15 @@ index 60e58b9..57548f1 100644
 +	return cfg.Model
 +}
 +
- func modelMetaFromConfig(bcl *config.ModelConfigLoader, name string) (schema.OllamaModelDetails, []string) {
--	configName := strings.Split(name, ":")[0]
--	cfg, exists := bcl.GetModelConfig(configName)
++func modelMetaFromConfig(bcl *config.ModelConfigLoader, modelPath, name string) (schema.OllamaModelDetails, []string) {
 +	cfg, exists := resolveModelConfig(bcl, name)
  	if !exists {
  		return schema.OllamaModelDetails{}, nil
  	}
- 	return modelDetailsFromModelConfig(&cfg), modelCapabilities(&cfg)
- }
- 
+-	return modelDetailsFromModelConfig(&cfg), modelCapabilities(&cfg)
++	return modelDetails(&cfg, readGGUFInfo(modelPath, cfg.Model)), modelCapabilities(&cfg)
++}
++
 +// resolveModelConfig looks up the configured name first. Only an untagged
 +// identifier or the conventional :latest spelling can fall back to its base.
 +func resolveModelConfig(bcl *config.ModelConfigLoader, name string) (config.ModelConfig, bool) {
@@ -3217,13 +3573,150 @@ index 60e58b9..57548f1 100644
 +	}
 +
 +	return config.ModelConfig{}, false
+ }
+ 
+ func modelDetailsFromModelConfig(cfg *config.ModelConfig) schema.OllamaModelDetails {
++	return modelDetails(cfg, nil)
 +}
 +
- func modelDetailsFromModelConfig(cfg *config.ModelConfig) schema.OllamaModelDetails {
++// modelDetails prefers what the GGUF header says about a model over what can
++// be guessed from its filename, and falls back to the guess when there is no
++// readable header.
++func modelDetails(cfg *config.ModelConfig, info *ggufInfo) schema.OllamaModelDetails {
  	family := cfg.Backend
  	details := schema.OllamaModelDetails{
+ 		Format:            "gguf",
+-		Family:            family,
+ 		ParameterSize:     extractParameterSize(cfg.Model),
+ 		QuantizationLevel: extractQuantizationLevel(cfg.Model),
+ 	}
++	if info != nil {
++		if info.Architecture != "" {
++			family = info.Architecture
++		}
++		if info.ParameterSize != "" {
++			details.ParameterSize = info.ParameterSize
++		}
++		if info.Quantization != "" {
++			details.QuantizationLevel = info.Quantization
++		}
++		details.ContextLength = servableContextLength(cfg, info)
++		details.EmbeddingLength = info.EmbeddingLength
++	}
++	details.Family = family
+ 	if family != "" {
+ 		details.Families = []string{family}
+ 	}
+ 	return details
+ }
+ 
+-// modelInfoFromModelConfig returns a small map of model_info entries derived
+-// from the LocalAI ModelConfig. Ollama clients use this map for architecture
+-// and context-length information; we expose what we can without loading the
+-// model.
+-func modelInfoFromModelConfig(cfg *config.ModelConfig) map[string]any {
+-	info := map[string]any{}
+-	if cfg.Backend != "" {
+-		info["general.architecture"] = cfg.Backend
++// modelParameters renders the configured generation defaults in the layout of
++// an Ollama Modelfile's PARAMETER block, which is what /api/show returns and
++// what clients display as a model's defaults. Only values the configuration
++// actually sets are listed.
++func modelParameters(cfg *config.ModelConfig) string {
++	var lines []string
++	add := func(key string, value any) {
++		lines = append(lines, fmt.Sprintf("%-30s %v", key, value))
++	}
++
++	if cfg.ContextSize != nil && *cfg.ContextSize > 0 {
++		add("num_ctx", *cfg.ContextSize)
++	}
++	if cfg.Temperature != nil {
++		add("temperature", *cfg.Temperature)
++	}
++	if cfg.TopK != nil {
++		add("top_k", *cfg.TopK)
++	}
++	if cfg.TopP != nil {
++		add("top_p", *cfg.TopP)
++	}
++	if cfg.MinP != nil {
++		add("min_p", *cfg.MinP)
++	}
++	if cfg.RepeatPenalty != 0 {
++		add("repeat_penalty", cfg.RepeatPenalty)
++	}
++	if cfg.PresencePenalty != 0 {
++		add("presence_penalty", cfg.PresencePenalty)
++	}
++	if cfg.FrequencyPenalty != 0 {
++		add("frequency_penalty", cfg.FrequencyPenalty)
++	}
++	for _, stop := range cfg.StopWords {
++		add("stop", fmt.Sprintf("%q", stop))
++	}
++	return strings.Join(lines, "\n")
++}
++
++// servableContextLength is the longest context a client can actually get.
++//
++// Ollama reports the trained maximum because it will allocate up to it. Here
++// the configured context_size is a hard ceiling: a larger num_ctx is clamped to
++// it. Reporting the trained maximum would invite clients to fill a window that
++// is then silently truncated, so the smaller of the two is reported.
++func servableContextLength(cfg *config.ModelConfig, info *ggufInfo) uint64 {
++	var trained uint64
++	if info != nil {
++		trained = info.ContextLength
+ 	}
+ 	if cfg.ContextSize != nil && *cfg.ContextSize > 0 {
+-		info["general.context_length"] = *cfg.ContextSize
++		configured := uint64(*cfg.ContextSize)
++		if trained == 0 || configured < trained {
++			return configured
++		}
++	}
++	return trained
++}
++
++// modelInfoFromModelConfig returns the model_info map. Ollama clients use it
++// for architecture and context-length information. With a readable GGUF it
++// carries the header's own scalar keys, as Ollama's does; without one it
++// carries what the configuration alone can vouch for.
++func modelInfoFromModelConfig(cfg *config.ModelConfig) map[string]any {
++	return modelInfo(cfg, nil)
++}
++
++func modelInfo(cfg *config.ModelConfig, info *ggufInfo) map[string]any {
++	result := map[string]any{}
++	architecture := cfg.Backend
++	if info != nil {
++		for key, value := range info.Scalars {
++			result[key] = value
++		}
++		if info.Architecture != "" {
++			architecture = info.Architecture
++		}
++	}
++	if architecture != "" {
++		result["general.architecture"] = architecture
++	}
++	if length := servableContextLength(cfg, info); length > 0 {
++		if info != nil && info.Architecture != "" {
++			result[info.Architecture+".context_length"] = length
++		} else {
++			result["general.context_length"] = length
++		}
+ 	}
+-	if len(info) == 0 {
++	if len(result) == 0 {
+ 		return nil
+ 	}
+-	return info
++	return result
+ }
 diff --git a/core/http/endpoints/ollama/models_test.go b/core/http/endpoints/ollama/models_test.go
-index b13cf59..ef2c669 100644
+index b13cf59..d335dc0 100644
 --- a/core/http/endpoints/ollama/models_test.go
 +++ b/core/http/endpoints/ollama/models_test.go
 @@ -12,6 +12,7 @@ import (
@@ -3234,7 +3727,7 @@ index b13cf59..ef2c669 100644
  	"github.com/mudler/LocalAI/core/schema"
  	. "github.com/onsi/ginkgo/v2"
  	. "github.com/onsi/gomega"
-@@ -89,9 +90,9 @@ var _ = Describe("Ollama endpoint handlers", func() {
+@@ -89,14 +90,14 @@ var _ = Describe("Ollama endpoint handlers", func() {
  			Expect(bcl.ReadModelConfig(path)).To(Succeed())
  		}
  
@@ -3246,6 +3739,12 @@ index b13cf59..ef2c669 100644
  			req.Header.Set("Content-Type", "application/json")
  			rec := httptest.NewRecorder()
  			c := e.NewContext(req, rec)
+ 
+-			handler := ollama.ShowModelEndpoint(bcl)
++			handler := ollama.ShowModelEndpoint(bcl, tmpDir)
+ 			Expect(handler(c)).To(Succeed())
+ 			Expect(rec.Code).To(Equal(http.StatusOK))
+ 
 @@ -113,7 +114,7 @@ embeddings: true
  parameters:
    model: Qwen3-4B-Embedding-Q4_K_M.gguf
@@ -3299,7 +3798,7 @@ index b13cf59..ef2c669 100644
 +			req := httptest.NewRequest(http.MethodPost, "/api/show", strings.NewReader(`{"name":"embed:other"}`))
 +			req.Header.Set("Content-Type", "application/json")
 +			rec := httptest.NewRecorder()
-+			Expect(ollama.ShowModelEndpoint(bcl)(e.NewContext(req, rec))).To(Succeed())
++			Expect(ollama.ShowModelEndpoint(bcl, tmpDir)(e.NewContext(req, rec))).To(Succeed())
 +			Expect(rec.Code).To(Equal(http.StatusNotFound))
 +		})
 +	})
@@ -4388,6 +4887,315 @@ index 0000000..0c831cd
 +	}
 +	return nil
 +}
+diff --git a/core/http/endpoints/ollama/request.go b/core/http/endpoints/ollama/request.go
+new file mode 100644
+index 0000000..c545cfe
+--- /dev/null
++++ b/core/http/endpoints/ollama/request.go
+@@ -0,0 +1,151 @@
++package ollama
++
++import (
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"strings"
++
++	"github.com/labstack/echo/v4"
++	"github.com/mudler/LocalAI/core/config"
++	"github.com/mudler/LocalAI/core/schema"
++	"github.com/mudler/LocalAI/core/services/galleryop"
++	"github.com/mudler/LocalAI/pkg/model"
++)
++
++// requestedModelKey holds the model name exactly as the client spelled it, so
++// responses can echo it after the body has been rewritten for the loader.
++const requestedModelKey = "OLLAMA_REQUESTED_MODEL"
++
++// AcceptAnyContentType makes the native routes decode their body as JSON
++// whatever Content-Type arrived, which is what Ollama does.
++//
++// echo's binder picks a decoder from the header, so a JSON body sent without
++// one (or as a urlencoded form, the `curl -d` default) binds to nothing. On
++// /api/chat that left the model empty and the shared middleware then served
++// the first available model, streaming: a wrong answer with no error.
++func AcceptAnyContentType() echo.MiddlewareFunc {
++	return func(next echo.HandlerFunc) echo.HandlerFunc {
++		return func(c echo.Context) error {
++			forceJSONContentType(c)
++			return next(c)
++		}
++	}
++}
++
++func forceJSONContentType(c echo.Context) {
++	header := c.Request().Header
++	if !strings.HasPrefix(header.Get(echo.HeaderContentType), echo.MIMEApplicationJSON) {
++		header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
++	}
++}
++
++// ResolveRequestedModel runs ahead of the shared model middleware on the
++// inference routes and settles everything about the model name that the shared
++// middleware answers in OpenAI's dialect or not at all:
++//
++//   - a missing body, malformed JSON or missing model is a 400 with Ollama's
++//     string error, never a silent default model;
++//   - the ":latest" spelling that /api/tags and /api/ps advertise for untagged
++//     configurations resolves to that configuration, by the same rule
++//     /api/show already uses;
++//   - an unknown model is Ollama's 404, {"error":"model 'x' not found"}. The
++//     shared middleware answers with an OpenAI error object, and clients that
++//     read .error as a string cannot render it.
++//
++// ml may be nil, in which case only configured models are known.
++func ResolveRequestedModel(bcl *config.ModelConfigLoader, ml *model.ModelLoader) echo.MiddlewareFunc {
++	return func(next echo.HandlerFunc) echo.HandlerFunc {
++		return func(c echo.Context) error {
++			forceJSONContentType(c)
++
++			raw, err := io.ReadAll(c.Request().Body)
++			if err != nil {
++				return ollamaError(c, http.StatusBadRequest, fmt.Sprintf("failed reading request body: %v", err))
++			}
++			if len(bytes.TrimSpace(raw)) == 0 {
++				return ollamaError(c, http.StatusBadRequest, "missing request body")
++			}
++
++			var fields map[string]json.RawMessage
++			if err := json.Unmarshal(raw, &fields); err != nil {
++				return ollamaError(c, http.StatusBadRequest, err.Error())
++			}
++
++			requested := jsonStringField(fields, "model")
++			if requested == "" {
++				// Deprecated by Ollama but still accepted by it.
++				requested = jsonStringField(fields, "name")
++			}
++			if requested == "" {
++				return ollamaError(c, http.StatusBadRequest, "model is required")
++			}
++
++			resolved, found := resolveRequestedName(bcl, ml, requested)
++			if !found {
++				return ollamaError(c, http.StatusNotFound, fmt.Sprintf("model '%s' not found", requested))
++			}
++
++			if resolved != requested || jsonStringField(fields, "model") == "" {
++				encoded, err := json.Marshal(resolved)
++				if err != nil {
++					return ollamaError(c, http.StatusInternalServerError, err.Error())
++				}
++				fields["model"] = encoded
++				if raw, err = json.Marshal(fields); err != nil {
++					return ollamaError(c, http.StatusInternalServerError, err.Error())
++				}
++			}
++
++			c.Set(requestedModelKey, requested)
++			c.Request().Body = io.NopCloser(bytes.NewReader(raw))
++			c.Request().ContentLength = int64(len(raw))
++			return next(c)
++		}
++	}
++}
++
++// RestoreRequestedModel puts the client's own spelling back on a bound request
++// so every response echoes the name that was asked for. The configuration has
++// been chosen by then, and nothing downstream loads by this field.
++func RestoreRequestedModel(c echo.Context, input schema.LocalAIRequest) {
++	requested, ok := c.Get(requestedModelKey).(string)
++	if !ok || requested == "" || input == nil {
++		return
++	}
++	input.ModelName(&requested)
++}
++
++func jsonStringField(fields map[string]json.RawMessage, key string) string {
++	var value string
++	if raw, ok := fields[key]; ok {
++		_ = json.Unmarshal(raw, &value)
++	}
++	return value
++}
++
++// resolveRequestedName returns the name the model loader knows a requested
++// model by. Configured names win, then the :latest fallback, then a loose
++// model file, which LocalAI serves without a configuration.
++func resolveRequestedName(bcl *config.ModelConfigLoader, ml *model.ModelLoader, requested string) (string, bool) {
++	if cfg, exists := resolveModelConfig(bcl, requested); exists {
++		return cfg.Name, true
++	}
++	if ml == nil {
++		return "", false
++	}
++
++	candidates := []string{requested}
++	if base, tag, tagged := strings.Cut(requested, ":"); tagged && tag == "latest" {
++		candidates = append(candidates, base)
++	}
++	for _, candidate := range candidates {
++		exists, err := galleryop.CheckIfModelExists(bcl, ml, candidate, galleryop.ALWAYS_INCLUDE)
++		if err == nil && exists {
++			return candidate, true
++		}
++	}
++	return "", false
++}
+diff --git a/core/http/endpoints/ollama/request_test.go b/core/http/endpoints/ollama/request_test.go
+new file mode 100644
+index 0000000..8fef626
+--- /dev/null
++++ b/core/http/endpoints/ollama/request_test.go
+@@ -0,0 +1,146 @@
++package ollama_test
++
++import (
++	"encoding/json"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++
++	"github.com/labstack/echo/v4"
++	"github.com/mudler/LocalAI/core/config"
++	"github.com/mudler/LocalAI/core/http/endpoints/ollama"
++	"github.com/mudler/LocalAI/core/schema"
++	. "github.com/onsi/ginkgo/v2"
++	. "github.com/onsi/gomega"
++)
++
++var _ = Describe("Ollama native request middleware", func() {
++	var (
++		e      *echo.Echo
++		tmpDir string
++		bcl    *config.ModelConfigLoader
++	)
++
++	BeforeEach(func() {
++		var err error
++		e = echo.New()
++		tmpDir, err = os.MkdirTemp("", "ollama-request-test-*")
++		Expect(err).ToNot(HaveOccurred())
++		bcl = config.NewModelConfigLoader(tmpDir)
++
++		for name, yaml := range map[string]string{
++			"untagged": "name: untagged\nbackend: llama-cpp\nparameters:\n  model: untagged.gguf\n",
++			"tagged":   "name: \"tagged:7b\"\nbackend: llama-cpp\nparameters:\n  model: tagged.gguf\n",
++		} {
++			path := filepath.Join(tmpDir, name+".yaml")
++			Expect(os.WriteFile(path, []byte(yaml), 0o644)).To(Succeed())
++			Expect(bcl.ReadModelConfig(path)).To(Succeed())
++		}
++	})
++
++	AfterEach(func() {
++		_ = os.RemoveAll(tmpDir)
++	})
++
++	// run sends body through the middleware chain the routes use and reports
++	// what the binder downstream would have seen.
++	run := func(contentType, body string) (rec *httptest.ResponseRecorder, bound *schema.OllamaChatRequest) {
++		req := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(body))
++		if contentType != "" {
++			req.Header.Set("Content-Type", contentType)
++		}
++		rec = httptest.NewRecorder()
++		c := e.NewContext(req, rec)
++
++		next := func(c echo.Context) error {
++			bound = new(schema.OllamaChatRequest)
++			if err := c.Bind(bound); err != nil {
++				return err
++			}
++			ollama.RestoreRequestedModel(c, bound)
++			return c.NoContent(http.StatusNoContent)
++		}
++		Expect(ollama.ResolveRequestedModel(bcl, nil)(next)(c)).To(Succeed())
++		return rec, bound
++	}
++
++	errorOf := func(rec *httptest.ResponseRecorder) string {
++		var envelope map[string]any
++		Expect(json.Unmarshal(rec.Body.Bytes(), &envelope)).To(Succeed())
++		message, isString := envelope["error"].(string)
++		Expect(isString).To(BeTrue(), "error must be a plain string, got %s", rec.Body.String())
++		return message
++	}
++
++	It("parses a JSON body that carries no Content-Type", func() {
++		rec, bound := run("", `{"model":"tagged:7b","stream":false}`)
++		Expect(rec.Code).To(Equal(http.StatusNoContent))
++		Expect(bound.Model).To(Equal("tagged:7b"))
++		Expect(bound.Stream).ToNot(BeNil())
++		Expect(*bound.Stream).To(BeFalse())
++	})
++
++	It("parses a JSON body sent as a urlencoded form, as curl -d does", func() {
++		rec, bound := run("application/x-www-form-urlencoded", `{"model":"tagged:7b"}`)
++		Expect(rec.Code).To(Equal(http.StatusNoContent))
++		Expect(bound.Model).To(Equal("tagged:7b"))
++	})
++
++	It("resolves the :latest spelling /api/tags advertises, and echoes it back", func() {
++		req := httptest.NewRequest(http.MethodPost, "/api/chat",
++			strings.NewReader(`{"model":"untagged:latest","messages":[]}`))
++		rec := httptest.NewRecorder()
++		c := e.NewContext(req, rec)
++
++		var seenByLoader string
++		next := func(c echo.Context) error {
++			raw, err := io.ReadAll(c.Request().Body)
++			Expect(err).ToNot(HaveOccurred())
++			var bound schema.OllamaChatRequest
++			Expect(json.Unmarshal(raw, &bound)).To(Succeed())
++			seenByLoader = bound.Model
++			ollama.RestoreRequestedModel(c, &bound)
++			Expect(bound.Model).To(Equal("untagged:latest"))
++			return nil
++		}
++		Expect(ollama.ResolveRequestedModel(bcl, nil)(next)(c)).To(Succeed())
++		Expect(seenByLoader).To(Equal("untagged"))
++	})
++
++	It("accepts the deprecated name field", func() {
++		rec, _ := run("", `{"name":"tagged:7b"}`)
++		Expect(rec.Code).To(Equal(http.StatusNoContent))
++	})
++
++	It("answers an unknown model with Ollama's string error", func() {
++		rec, _ := run("application/json", `{"model":"nope:latest"}`)
++		Expect(rec.Code).To(Equal(http.StatusNotFound))
++		Expect(errorOf(rec)).To(Equal("model 'nope:latest' not found"))
++	})
++
++	It("does not fall back from a real tag to the base name", func() {
++		rec, _ := run("application/json", `{"model":"untagged:7b"}`)
++		Expect(rec.Code).To(Equal(http.StatusNotFound))
++	})
++
++	It("refuses a request with no model instead of serving a default", func() {
++		rec, _ := run("application/json", `{"messages":[]}`)
++		Expect(rec.Code).To(Equal(http.StatusBadRequest))
++		Expect(errorOf(rec)).To(Equal("model is required"))
++	})
++
++	It("refuses an empty body", func() {
++		rec, _ := run("", ``)
++		Expect(rec.Code).To(Equal(http.StatusBadRequest))
++		Expect(errorOf(rec)).To(Equal("missing request body"))
++	})
++
++	It("refuses malformed JSON with a string error", func() {
++		rec, _ := run("", `{"model":`)
++		Expect(rec.Code).To(Equal(http.StatusBadRequest))
++		Expect(errorOf(rec)).ToNot(BeEmpty())
++	})
++})
 diff --git a/core/http/endpoints/openai/chat.go b/core/http/endpoints/openai/chat.go
 index fcec189..d7ae202 100644
 --- a/core/http/endpoints/openai/chat.go
@@ -5975,10 +6783,45 @@ index 839f406..4032628 100644
  
  		// Track whether ChatDeltas from the C++ autoparser contain
 diff --git a/core/http/routes/ollama.go b/core/http/routes/ollama.go
-index 6e8d976..a620c35 100644
+index 6e8d976..7afa532 100644
 --- a/core/http/routes/ollama.go
 +++ b/core/http/routes/ollama.go
-@@ -59,13 +59,13 @@ func RegisterOllamaRoutes(app *echo.Echo,
+@@ -23,6 +23,14 @@ func RegisterOllamaRoutes(app *echo.Echo,
+ 	usageMiddleware := middleware.UsageMiddleware(application.StatsRecorder(), application.FallbackUser())
+ 	nodeHeaderMiddleware := middleware.ExposeNodeHeader(application.ApplicationConfig())
+ 
++	// The shared model middleware speaks OpenAI: it needs a JSON Content-Type,
++	// knows nothing of the :latest spelling the listing routes advertise, and
++	// reports an unknown model as an OpenAI error object. resolveModel settles
++	// all three in Ollama's terms before it runs; restoreModel then puts the
++	// client's spelling back so responses echo what was asked for.
++	resolveModel := ollama.ResolveRequestedModel(application.ModelConfigLoader(), application.ModelLoader())
++	restoreModel := restoreOllamaRequestedModel()
++
+ 	// Chat endpoint: POST /api/chat
+ 	chatHandler := ollama.ChatEndpoint(
+ 		application.ModelConfigLoader(),
+@@ -34,8 +42,10 @@ func RegisterOllamaRoutes(app *echo.Echo,
+ 		nodeHeaderMiddleware,
+ 		usageMiddleware,
+ 		traceMiddleware,
++		resolveModel,
+ 		re.BuildFilteredFirstAvailableDefaultModel(config.BuildUsecaseFilterFn(config.FLAG_CHAT)),
+ 		re.SetModelAndConfig(func() schema.LocalAIRequest { return new(schema.OllamaChatRequest) }),
++		restoreModel,
+ 		setOllamaChatRequestContext(application.ApplicationConfig()),
+ 		pii.RequestMiddleware(application.PIIRedactor(), application.PIIEvents(), piiadapter.OllamaChat(), application.FallbackUser(), pii.WithNERResolver(application.PIINERResolver()), pii.WithPolicyResolver(application.PIIPolicyResolver())),
+ 	}
+@@ -52,37 +62,75 @@ func RegisterOllamaRoutes(app *echo.Echo,
+ 		nodeHeaderMiddleware,
+ 		usageMiddleware,
+ 		traceMiddleware,
++		resolveModel,
+ 		re.BuildFilteredFirstAvailableDefaultModel(config.BuildUsecaseFilterFn(config.FLAG_CHAT)),
+ 		re.SetModelAndConfig(func() schema.LocalAIRequest { return new(schema.OllamaGenerateRequest) }),
++		restoreModel,
+ 		setOllamaGenerateRequestContext(application.ApplicationConfig()),
+ 		pii.RequestMiddleware(application.PIIRedactor(), application.PIIEvents(), piiadapter.OllamaGenerate(), application.FallbackUser(), pii.WithNERResolver(application.PIINERResolver()), pii.WithPolicyResolver(application.PIIPolicyResolver())),
  	}
  	app.POST("/api/generate", generateHandler, generateMiddleware...)
  
@@ -5995,8 +6838,10 @@ index 6e8d976..a620c35 100644
  		nodeHeaderMiddleware,
  		usageMiddleware,
  		traceMiddleware,
-@@ -73,8 +73,23 @@ func RegisterOllamaRoutes(app *echo.Echo,
++		resolveModel,
+ 		re.BuildFilteredFirstAvailableDefaultModel(config.BuildUsecaseFilterFn(config.FLAG_EMBEDDINGS)),
  		re.SetModelAndConfig(func() schema.LocalAIRequest { return new(schema.OllamaEmbedRequest) }),
++		restoreModel,
  		pii.RequestMiddleware(application.PIIRedactor(), application.PIIEvents(), piiadapter.OllamaEmbed(), application.FallbackUser(), pii.WithNERResolver(application.PIINERResolver()), pii.WithPolicyResolver(application.PIIPolicyResolver())),
  	}
 -	app.POST("/api/embed", embedHandler, embedMiddleware...)
@@ -6013,15 +6858,19 @@ index 6e8d976..a620c35 100644
 +		nodeHeaderMiddleware,
 +		usageMiddleware,
 +		traceMiddleware,
++		resolveModel,
 +		re.BuildFilteredFirstAvailableDefaultModel(config.BuildUsecaseFilterFn(config.FLAG_EMBEDDINGS)),
 +		re.SetModelAndConfig(func() schema.LocalAIRequest { return new(schema.OllamaLegacyEmbeddingsRequest) }),
++		restoreModel,
 +		pii.RequestMiddleware(application.PIIRedactor(), application.PIIEvents(), piiadapter.OllamaLegacyEmbeddings(), application.FallbackUser(), pii.WithNERResolver(application.PIINERResolver()), pii.WithPolicyResolver(application.PIIPolicyResolver())),
 +	}
 +	app.POST("/api/embeddings", legacyEmbedHandler, legacyEmbedMiddleware...)
  
  	// Model management endpoints (no model-specific middleware needed)
  	app.GET("/api/tags", ollama.ListModelsEndpoint(application.ModelConfigLoader(), application.ModelLoader()))
-@@ -83,6 +98,23 @@ func RegisterOllamaRoutes(app *echo.Echo,
+ 	app.HEAD("/api/tags", ollama.ListModelsEndpoint(application.ModelConfigLoader(), application.ModelLoader()))
+-	app.POST("/api/show", ollama.ShowModelEndpoint(application.ModelConfigLoader()))
++	app.POST("/api/show", ollama.ShowModelEndpoint(application.ModelConfigLoader(), application.ModelLoader().ModelPath), ollama.AcceptAnyContentType())
  	app.GET("/api/ps", ollama.ListRunningEndpoint(application.ModelConfigLoader(), application.ModelLoader()))
  	app.GET("/api/version", ollama.VersionEndpoint())
  	app.HEAD("/api/version", ollama.VersionEndpoint())
@@ -6035,7 +6884,7 @@ index 6e8d976..a620c35 100644
 +	app.POST("/api/pull", ollama.PullEndpoint(
 +		application.ModelConfigLoader(),
 +		application.ModelLoader(),
-+	))
++	), ollama.AcceptAnyContentType())
 +	app.POST("/api/push", ollama.NotImplementedEndpoint("/api/push", ollama.PullPushGuidance()))
 +	app.POST("/api/create", ollama.NotImplementedEndpoint("/api/create", ollama.MutationGuidance()))
 +	app.POST("/api/copy", ollama.NotImplementedEndpoint("/api/copy", ollama.MutationGuidance()))
@@ -6045,8 +6894,28 @@ index 6e8d976..a620c35 100644
  }
  
  // RegisterOllamaRootEndpoint registers the Ollama "/" health check.
+@@ -92,6 +140,19 @@ func RegisterOllamaRootEndpoint(app *echo.Echo) {
+ 	app.HEAD("/", ollama.HeartbeatEndpoint())
+ }
+ 
++// restoreOllamaRequestedModel runs after the shared model middleware has bound
++// the request and chosen its configuration.
++func restoreOllamaRequestedModel() echo.MiddlewareFunc {
++	return func(next echo.HandlerFunc) echo.HandlerFunc {
++		return func(c echo.Context) error {
++			if input, ok := c.Get(middleware.CONTEXT_LOCALS_KEY_LOCALAI_REQUEST).(schema.LocalAIRequest); ok {
++				ollama.RestoreRequestedModel(c, input)
++			}
++			return next(c)
++		}
++	}
++}
++
+ // setOllamaChatRequestContext sets up context and cancellation for Ollama chat requests
+ func setOllamaChatRequestContext(appConfig *config.ApplicationConfig) echo.MiddlewareFunc {
+ 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 diff --git a/core/schema/ollama.go b/core/schema/ollama.go
-index 8ea414d..c5f77d8 100644
+index 8ea414d..2d3405e 100644
 --- a/core/schema/ollama.go
 +++ b/core/schema/ollama.go
 @@ -93,12 +93,42 @@ func jsonNumberToIntPtr(n *json.Number) (*int, error) {
@@ -6221,10 +7090,14 @@ index 8ea414d..c5f77d8 100644
  // OllamaShowRequest represents a request to the Ollama Show API
  type OllamaShowRequest struct {
  	Name    string `json:"name"`
-@@ -293,6 +405,15 @@ type OllamaModelDetails struct {
+@@ -291,6 +403,17 @@ type OllamaModelDetails struct {
+ 	Families          []string `json:"families,omitempty"`
+ 	ParameterSize     string   `json:"parameter_size,omitempty"`
  	QuantizationLevel string   `json:"quantization_level,omitempty"`
- }
- 
++	ContextLength     uint64   `json:"context_length,omitempty"`
++	EmbeddingLength   uint64   `json:"embedding_length,omitempty"`
++}
++
 +// OllamaPullProgress is one line of Ollama's pull progress stream.
 +type OllamaPullProgress struct {
 +	Status    string `json:"status,omitempty"`
@@ -6232,12 +7105,10 @@ index 8ea414d..c5f77d8 100644
 +	Total     int64  `json:"total,omitempty"`
 +	Completed int64  `json:"completed,omitempty"`
 +	Error     string `json:"error,omitempty"`
-+}
-+
+ }
+ 
  // OllamaModelEntry represents a model in the list response
- type OllamaModelEntry struct {
- 	Name         string             `json:"name"`
-@@ -331,13 +452,31 @@ type OllamaVersionResponse struct {
+@@ -331,13 +454,31 @@ type OllamaVersionResponse struct {
  	Version string `json:"version"`
  }
  

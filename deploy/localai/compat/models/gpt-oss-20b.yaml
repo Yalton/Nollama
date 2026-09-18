@@ -4,7 +4,11 @@ backend: llama-cpp
 parameters:
   model: gpt-oss-20b-MXFP4.gguf
 
-context_size: 8192
+# A ceiling, not a default: a client's num_ctx is honored up to this and clamped
+# above it, so 8192 here silently truncated every client that asked for more.
+# 32768 is the largest tier qualified for this model on the 24 GB card (12/12
+# needle recall), and this file differs from gpt-oss-20b-32k.yaml only in name.
+context_size: 32768
 threads: 12
 f16: true
 gpu_layers: 999
