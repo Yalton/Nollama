@@ -58,7 +58,7 @@ Patch gate: `test-chat-patch.sh` PASS from a fresh checkout (15 new specs).
 Harness: new `client_fidelity` gate, seven rows, with self-test fixtures that
 prove an OpenAI error object and a `.part` listing are rejected.
 
-## Full ledger: two runs, neither clean
+## Full ledger: two contended runs, then a clean one
 
 Both full runs collided with a production client (`192.168.50.154`, Nemotron
 through `/v1/chat/completions` on 11434) on the shared 24 GB card.
@@ -85,7 +85,28 @@ exactly 15 minutes. A full run needs the card reserved, not merely observed
 idle. Note the client sends `keep_alive: -1`, so production holds 18.5 GB
 indefinitely once it has been called; an idle check will never pass by waiting.
 
-The image is therefore **not yet qualified by a clean ledger.**
+### Run 3, on a reserved card: 159 PASS / 22 BLOCKED
+
+The production client (the OpenHands bot on `192.168.50.154`) was stopped with
+the operator's permission, production's pinned model unloaded, and the card
+confirmed empty at 787 MiB before starting. Production logged no inference
+request between 18:02:47 and 18:52:10 UTC; the bot was restarted afterwards.
+
+| | Previous ledger (2026-08-30) | This image |
+| --- | --- | --- |
+| PASS | 152 | **159** |
+| BLOCKED | 22 | **22** |
+| `resource_exhausted` | 0 | 0 |
+
+The seven additional passes are the seven new `client_fidelity` rows. All 22
+blocks are the documented gpt-oss grammar limitation (issue #1): 20
+`structured_*` rows and the `json`/`schema` rows of `/api/generate`. No row
+that passed on 2026-08-30 fails now, so the change to the shared request path
+and the 32768 ceiling on `gpt-oss:20b` are both qualified.
+
+Ledger: `2026-09-18-feature-gates-client-fidelity.tsv`
+(`32865dc88673051a7aa0789400b3e01e52c9d8dc097ffbfc7f9be971751980a0`), produced by
+`feature-gates.sh` `0753928624b9c0dfe4928d3218ecb088e8ce98b2a5c1a21593acc7af95bd85a3`.
 
 ## Production name parity
 
@@ -114,7 +135,6 @@ ceiling, and that client can now see the real ceiling in `/api/show`.
 
 | Item | Nature |
 | --- | --- |
-| clean full ledger on this image | needs the GPU reserved for about an hour |
 | stale `nemotron-3.5-lightning-30b-a3b-q4_0.gguf.part` (2.3 GB) in the model directory | unreferenced and hidden from `/api/tags`; left for the operator to delete |
 | `qwen3-vl:latest` listed but unloadable | issue #2, unchanged |
 | gpt-oss with any grammar | issue #1, unchanged |
