@@ -12,3 +12,11 @@ gpu_layers: 999
 options:
   - use_jinja:true
   - reasoning_format:auto
+
+# gpt-oss answers in harmony channels and its chat parser rejects anything else.
+# A grammar that forces a bare "{" as the first token yields valid JSON that the
+# backend then cannot parse, surfacing as "Unexpected error in RPC handling".
+# Opening the final channel in the grammar fixes JSON mode and schemas alike.
+function:
+  grammar:
+    prefix: "<|channel|>final<|message|>"

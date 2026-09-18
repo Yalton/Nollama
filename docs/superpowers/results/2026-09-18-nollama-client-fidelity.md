@@ -127,9 +127,12 @@ These configurations live on the GPU box only, like the other symlinked models.
 as the `-32k` alias that passed 12/12 needle recall. `qwen3.6:27b` stays at
 8192, because unlike its `-32k` alias it loads the vision projector on the GPU
 and its fit at 32768 has not been measured. The other base names are also 8192
-and unmeasured. Production Ollama sets no `OLLAMA_CONTEXT_LENGTH`, so its own
-default is 4096; the gap only affects a client that sends `num_ctx` above the
-ceiling, and that client can now see the real ceiling in `/api/show`.
+and unmeasured.
+
+**Superseded the same day:** this section originally said production's default
+was 4096. Production's log shows a VRAM-derived default of 32768 on this card,
+so the 8192 ceilings were a regression. They were measured and raised in
+`2026-09-18-nollama-context-and-gpt-oss.md`.
 
 ## Still open
 

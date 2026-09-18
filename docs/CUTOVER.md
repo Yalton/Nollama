@@ -70,10 +70,10 @@ before being accepted.
 
 | Limitation | Effect |
 | --- | --- |
-| gpt-oss cannot use any GBNF grammar | JSON mode and schemas fail for that model on both protocols |
 | `qwen3-vl` will not load | `key not found in model: qwen3vl.rope.dimension_sections`; the bundled llama.cpp is older than the one Ollama ships |
-| Context sizes are explicit here | Ollama derives them from VRAM; a client needing more than the configured size fails rather than adapting |
+| Context sizes are explicit here | Ollama derives a default from VRAM (32768 on this card); here each model has a measured ceiling, reported by `/api/show`. A prompt beyond it is refused with an explicit error, never truncated |
 
-The first two were retested against the `master` backend build published
-2026-08-29, which is newer than the pinned one. Neither is fixed there, so the
-pin is unchanged.
+`qwen3-vl` was retested against the `master` backend build published
+2026-08-29 and is not fixed there. gpt-oss structured output was listed here
+until 2026-09-18; it was a configuration defect, not a backend limit. See
+`docs/superpowers/results/2026-09-18-nollama-context-and-gpt-oss.md`.

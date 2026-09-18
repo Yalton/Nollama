@@ -5,7 +5,16 @@ parameters:
   model: Qwen3.6-27B-Q4_K_M.gguf
 
 mmproj: mmproj-Qwen3.6-27B-BF16.gguf
-context_size: 8192
+# Measured on the 24 GB card with the vision projector resident:
+#   f16 cache  40960 -> 23.6 GB (no headroom)   65536 -> does not load
+#   q8_0 cache 49152 -> 22.6 GB                 65536 -> 23.2 GB   98304 -> does not load
+# 49152 with a q8_0 cache leaves about 1.9 GB for whatever else shares the card.
+# Recall verified at 44,290 prompt tokens. Production Ollama gave this model a
+# VRAM-derived default of 32768, so 8192 here was a regression, not parity.
+context_size: 49152
+flash_attention: "on"
+cache_type_k: q8_0
+cache_type_v: q8_0
 threads: 12
 f16: true
 gpu_layers: 999

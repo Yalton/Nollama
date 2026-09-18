@@ -5821,16 +5821,17 @@ index 43d4ab2..ea6e716 100644
 +}
 diff --git a/core/http/endpoints/openai/chat_engine.go b/core/http/endpoints/openai/chat_engine.go
 new file mode 100644
-index 0000000..8361930
+index 0000000..9d926ad
 --- /dev/null
 +++ b/core/http/endpoints/openai/chat_engine.go
-@@ -0,0 +1,562 @@
+@@ -0,0 +1,583 @@
 +package openai
 +
 +import (
 +	"encoding/json"
 +	"errors"
 +	"fmt"
++	"strings"
 +
 +	"github.com/mudler/LocalAI/core/backend"
 +	"github.com/mudler/LocalAI/core/config"
@@ -5961,7 +5962,7 @@ index 0000000..8361930
 +
 +		switch responseFormat.Type {
 +		case "json_object":
-+			req.Grammar = functions.JSONBNF
++			req.Grammar = jsonModeGrammar(cfg)
 +		case "json_schema":
 +			jsonSchema := schema.JsonSchemaRequest{}
 +			encoded, err := json.Marshal(cfg.ResponseFormatMap)
@@ -6387,6 +6388,58 @@ index 0000000..8361930
 +	}
 +	return nil
 +}
++
++// jsonModeGrammar is the fixed JSON grammar, behind the model's configured
++// grammar prefix when it has one.
++//
++// Schema grammars already honor function.grammar.prefix; JSON mode used a
++// constant and so ignored it. The prefix matters for models whose chat parser
++// expects framing around the answer. gpt-oss is the case that found this: its
++// parser only accepts harmony output, so a grammar that forces a bare "{" as
++// the first token yields valid JSON that the backend then fails to parse,
++// surfacing as "Unexpected error in RPC handling". With the prefix
++// "<|channel|>final<|message|>" the model opens the final channel itself and
++// the same JSON parses.
++func jsonModeGrammar(cfg *config.ModelConfig) string {
++	prefix := cfg.FunctionsConfig.GrammarConfig.Prefix
++	if prefix == "" {
++		return functions.JSONBNF
++	}
++	body := strings.Replace(functions.JSONBNF, "root   ::= object", "realvalue ::= object", 1)
++	return fmt.Sprintf("root ::= %q realvalue\n%s", prefix, body)
++}
+diff --git a/core/http/endpoints/openai/chat_engine_jsonmode_test.go b/core/http/endpoints/openai/chat_engine_jsonmode_test.go
+new file mode 100644
+index 0000000..6cbe1c3
+--- /dev/null
++++ b/core/http/endpoints/openai/chat_engine_jsonmode_test.go
+@@ -0,0 +1,26 @@
++package openai
++
++import (
++	"strings"
++
++	"github.com/mudler/LocalAI/core/config"
++	"github.com/mudler/LocalAI/pkg/functions"
++	. "github.com/onsi/ginkgo/v2"
++	. "github.com/onsi/gomega"
++)
++
++var _ = Describe("jsonModeGrammar", func() {
++	It("is the plain JSON grammar when no prefix is configured", func() {
++		Expect(jsonModeGrammar(&config.ModelConfig{})).To(Equal(functions.JSONBNF))
++	})
++
++	It("puts the configured prefix ahead of the JSON object", func() {
++		cfg := &config.ModelConfig{}
++		cfg.FunctionsConfig.GrammarConfig.Prefix = "<|channel|>final<|message|>"
++
++		grammar := jsonModeGrammar(cfg)
++		Expect(grammar).To(HavePrefix(`root ::= "<|channel|>final<|message|>" realvalue` + "\n"))
++		Expect(grammar).To(ContainSubstring("realvalue ::= object"))
++		Expect(strings.Count(grammar, "root ")).To(Equal(1), "exactly one root rule")
++	})
++})
 diff --git a/core/http/endpoints/openai/chat_engine_test.go b/core/http/endpoints/openai/chat_engine_test.go
 new file mode 100644
 index 0000000..363381f

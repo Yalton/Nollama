@@ -5,10 +5,9 @@ parameters:
   model: gpt-oss-20b-MXFP4.gguf
 
 # A ceiling, not a default: a client's num_ctx is honored up to this and clamped
-# above it, so 8192 here silently truncated every client that asked for more.
-# 32768 is the largest tier qualified for this model on the 24 GB card (12/12
-# needle recall), and this file differs from gpt-oss-20b-32k.yaml only in name.
-context_size: 32768
+# above it. gpt-oss uses sliding-window attention, so its cache is small: at the
+# full trained 131072 the model is resident in 15.5 GB of the 24 GB card.
+context_size: 131072
 threads: 12
 f16: true
 gpu_layers: 999
@@ -16,3 +15,11 @@ gpu_layers: 999
 options:
   - use_jinja:true
   - reasoning_format:auto
+
+# gpt-oss answers in harmony channels and its chat parser rejects anything else.
+# A grammar that forces a bare "{" as the first token yields valid JSON that the
+# backend then cannot parse, surfacing as "Unexpected error in RPC handling".
+# Opening the final channel in the grammar fixes JSON mode and schemas alike.
+function:
+  grammar:
+    prefix: "<|channel|>final<|message|>"
