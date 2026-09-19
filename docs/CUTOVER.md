@@ -70,7 +70,7 @@ before being accepted.
 
 | Limitation | Effect |
 | --- | --- |
-| `qwen3-vl` will not load | `key not found in model: qwen3vl.rope.dimension_sections`; the bundled llama.cpp is older than the one Ollama ships |
+| `qwen3-vl` and `llava` are not served | `qwen3-vl`'s GGUF targets Ollama's own engine (`key not found in model: qwen3vl.rope.dimension_sections`); both were dropped by the operator on 2026-09-18. A client naming either gets a 404 |
 | Context sizes are explicit here | Ollama derives a default from VRAM (32768 on this card); here each model has a measured ceiling, reported by `/api/show`. A prompt beyond it is refused with an explicit error, never truncated |
 
 `qwen3-vl` was retested against the `master` backend build published

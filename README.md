@@ -76,5 +76,5 @@ See `docs/superpowers/results/` for qualification ledgers and the record of
 what real clients have exercised. Known limits are listed there. The former
 hard blocker, structured output on gpt-oss, is resolved: the model needs its
 grammar to open the harmony final channel, which is one line of model
-configuration (`function.grammar.prefix`). The remaining model gap is
-`qwen3-vl`, whose GGUF targets Ollama's own engine.
+configuration (`function.grammar.prefix`). The latest ledger is 181 PASS / 0 BLOCKED.
+`qwen3-vl`, whose GGUF targets Ollama's own engine, is not served.

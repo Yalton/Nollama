@@ -47,8 +47,25 @@ Fix, in two parts:
 Cost: the prefix opens the final channel directly, so a constrained request
 skips the analysis channel. Unconstrained requests still think.
 
-The 22 BLOCKED ledger rows are all this defect and are expected to pass; the
-full ledger has **not** been re-run on this image.
+### Full ledger, 2026-09-19: 181 PASS / 0 BLOCKED
+
+Run on image `358af2fa…` with the production client stopped by the operator's
+leave and the card confirmed empty (769 MiB); production logged no inference
+request during it, and the client was restarted afterwards.
+
+| | 2026-08-30 | 2026-09-18 | 2026-09-19 |
+| --- | --- | --- | --- |
+| PASS | 152 | 159 | **181** |
+| BLOCKED | 22 | 22 | **0** |
+
+The 22 rows that were blocked since the first ledger all pass. The run took
+seven minutes against fifty: the earlier run spent 2,416 s in `structured_json`
+alone, retrying and cooling down on the failing gpt-oss rows, which now take 7 s.
+Same 181 rows in both files.
+
+Ledger: `2026-09-19-feature-gates-full-pass.tsv`
+(`532e1675a48c1d8f99637118f3b2b9cfe5120834976be06bf4bef9b7f0a56753`), harness
+`0753928624b9c0dfe4928d3218ecb088e8ce98b2a5c1a21593acc7af95bd85a3`.
 
 ## Context ceilings
 
@@ -82,15 +99,15 @@ them enabled.
 
 ## Removed
 
-`llava:latest` was removed from staging at the operator's request (config moved
-to the backup directory, symlinks deleted). Production Ollama still has it.
+`llava:latest` and `qwen3-vl:latest` were removed from staging at the
+operator's request (configs moved to the backup directory, symlinks deleted).
+Production Ollama still has both. `qwen3-vl` never loaded here (issue #2).
 Vision is served by `qwen3.6:27b`, `qwen3.8:27b`, `muse-glimmer` and
 `moondream`.
 
 ## Still open
 
-| Item | Nature |
-| --- | --- |
-| full ledger on image `358af2fa…` | needs the GPU reserved for about fifty minutes; expected 181 PASS / 0 BLOCKED |
-| `qwen3-vl:latest` listed but unloadable | issue #2, unchanged |
-| one resident model at a time | a client that pins a model with `keep_alive: -1` (the OpenHands bot does) blocks every other model until it is unloaded |
+Nothing blocks a cutover. One behaviour to know before it: one model is
+resident at a time, which the operator has accepted. A client that pins a model
+with `keep_alive: -1` (the OpenHands bot does) holds the card until another
+request evicts it.
