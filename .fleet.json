@@ -1,0 +1,14 @@
+{
+  "types": [
+    "agent-tool",
+    "web-service"
+  ],
+  "verify_command": "bash deploy/localai/compat/test-chat-patch.sh",
+  "git_authority": {
+    "commit": "agent",
+    "push_branch": "agent",
+    "push_main": "owner",
+    "merge": "pr",
+    "default_branch": "main"
+  }
+}
